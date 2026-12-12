@@ -8,6 +8,9 @@ A lightweight, native Linux laptop performance, cooling, RGB, and hardware monit
 > RevoCtrl is derived from and substantially re-engineered based on **[RevoPanel](https://github.com/leychan/revo-panel)** by **[leychan](https://github.com/leychan)** (licensed under `GPL-3.0-only`), and its **UI design references [OpenRevo](https://github.com/faintonce/open-revo)** by **[faintonce](https://github.com/faintonce)**.  
 > In accordance with `GPL-3.0-only` and open-source community conventions, this project retains the `GPL-3.0-only` license and explicitly notes its modifications: replacing the WebKitGTK/Tauri frontend with a native dual-process architecture (headless Rust D-Bus tray daemon + on-demand C++20 Wayland/X11 Cairo UI), and adding AMD PBO/Curve Optimizer & SMU tuning, NVIDIA RTX power/clock controls, built-in fan curve & EC calibration, a Tasks/Hardware Monitor view, presets, and multi-desktop support. See [License & Credits](#license--credits) for full upstream acknowledgments.
 
+> **AI-Assisted Development & Human Verification Notice**  
+> This software was heavily developed with AI assistance and welcomes human verification, code review, and community auditing. Because RevoCtrl interacts directly with low-level hardware interfaces (`sysfs`, AMD SMU, laptop EC, and GPU controls), please review critical code paths and validate behavior carefully on your own hardware before prolonged daily use.
+
 ---
 
 ## Interface Previews
@@ -25,13 +28,26 @@ A lightweight, native Linux laptop performance, cooling, RGB, and hardware monit
 
 ---
 
-## First Verified Device & Untested Environment Notice
+## Hardware Compatibility, Verified Device & Untested Notice
 
 ### First Verified Device
 - **Model**: **MECHREVO Canglong 16 Ultra** (`CANGLONG Series`)
 - **CPU**: AMD Ryzen 9 9955HX3D (16 Cores / 32 Threads, Granite Ridge Zen 5)
 - **GPU**: NVIDIA GeForce RTX 5090 Laptop GPU
 - **Verified Environment**: Ubuntu 24.04 / 26.04 LTS (`x86_64`), KDE Plasma, `tuxedo_io` (`0.3.9`), `ryzen_smu` (`0.1.7`), NVIDIA proprietary driver
+
+### Cross-Brand & Non-AMD Platform Compatibility
+
+#### 1. Non-MECHREVO Chassis (Other Brands / OEMs)
+- **RGB Lighting (Incompatible)**: `src/lighting.rs` hardcodes matching for ITE 8291/8233 USB HID devices (`048d:600b` / `048d:7001`) and specific `report_descriptor` structures. Only MECHREVO / Tongfang / Uniwill chassis equipped with the same ITE controller are supported; other chassis will not be recognized.
+- **Fan Control (Partially Compatible)**: `src/fan.rs` automatically falls back in the following priority order:
+  1. `/dev/tuxedo_io` (Uniwill / MECHREVO-specific, see `src/tuxedo.rs`);
+  2. **Standard kernel `hwmon` PWM nodes (`/sys/class/hwmon`)**: works generically as long as the target laptop's kernel driver exposes standard `hwmon` PWM interfaces;
+  3. **`ec_sys` debugfs (`/sys/kernel/debug/ec/ec0/io`, see `src/fan_ec.rs`)**: requires manually providing an EC register profile for the target model in `/etc/revo-ctrl/fan-ec`.
+
+#### 2. Non-AMD CPUs (e.g. Intel Platforms)
+- **General Tuning (Compatible)**: CPU frequency / governor / EPP / Boost, standard kernel `powercap` RAPL power limits (`/sys/class/powercap`), and NVIDIA GPU tuning in `src/tuning.rs` all rely on generic Linux interfaces and work normally on Intel CPUs.
+- **AMD-Exclusive Tuning (Incompatible)**: Advanced SMU / power tuning in `src/tuning.rs` (as well as AMD PBO / Curve Optimizer in `src/pbo.rs`) depends on the `ryzen_smu` kernel driver (`/sys/kernel/ryzen_smu_drv`) or `ryzenadj` / `ryzenadj-ng`, and will be detected as unavailable on non-AMD platforms.
 
 ### Untested Environments & Versions Notice
 - Packaging and installers for **Fedora / RHEL / Rocky (`dnf`)**, **Arch / Manjaro (`pacman`)**, **openSUSE (`zypper`)**, and older **`glibc < 2.39` distributions** (such as Ubuntu 22.04, Debian 12, Rocky 9) are provided based on standard package conventions, **but have not yet been verified on bare metal**.
@@ -204,7 +220,7 @@ A ~490px macOS-inspired single-column quick panel ideal for everyday switching: 
   <img src="docs/screenshots/card-lighting.png" alt="RGB Lighting Controls" width="540" />
 </p>
 
-- Hardware-agnostic ITE USB HID (`048d:600b` & `048d:7001`) control for **Keyboard**, **Lid Logo**, and **Front Light Bar**.
+- Direct ITE 8291/8233 USB HID (`048d:600b` & `048d:7001`) control for compatible MECHREVO / Tongfang / Uniwill chassis (**Keyboard**, **Lid Logo**, and **Front Light Bar**).
 - Supports **Brightness**, **10+ lighting effects** (`Solid`, `Breathing`, `Wave`, `Reactive`, `Rainbow`, `Ripple`, `Marquee`, `Rain`, `Aurora`, `Fireworks`, `Off`), preset color swatches, plus **Speed & Direction**.
 
 ### 10. Kernel Sensors (`hwmon`)

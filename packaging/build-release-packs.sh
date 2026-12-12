@@ -136,10 +136,15 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     sed "s/__ADMIN_GROUP__/sudo/g" "$ROOT_DIR/packaging/udev/99-revo-ctrl.rules" > "$DEB_ROOT/usr/lib/udev/rules.d/99-revo-ctrl.rules"
     chmod 0644 "$DEB_ROOT/usr/lib/udev/rules.d/99-revo-ctrl.rules"
 
+    install -m 0644 "$ROOT_DIR/README.md" "$DEB_ROOT/usr/share/doc/revo-ctrl/README.md"
+    [[ -f "$ROOT_DIR/README.zh-CN.md" ]] && install -m 0644 "$ROOT_DIR/README.zh-CN.md" "$DEB_ROOT/usr/share/doc/revo-ctrl/README.zh-CN.md"
+    [[ -f "$ROOT_DIR/README.zh-TW.md" ]] && install -m 0644 "$ROOT_DIR/README.zh-TW.md" "$DEB_ROOT/usr/share/doc/revo-ctrl/README.zh-TW.md"
+
     cat > "$DEB_ROOT/usr/share/doc/revo-ctrl/copyright" <<'EOF'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: RevoCtrl
 Source: https://github.com/revo-ctrl/revo-ctrl
+Comment: Derived from RevoPanel by leychan (GPL-3.0-only); UI design references OpenRevo by faintonce.
 
 Files: *
 Copyright: 2026 RevoCtrl Maintainers

@@ -8,6 +8,9 @@
 > 本软件基于 **[leychan](https://github.com/leychan)** 开发的 **[RevoPanel](https://github.com/leychan/revo-panel)**（`GPL-3.0-only` 许可协议）进行深度改良与重构，且**界面（UI）设计参考了 [faintonce](https://github.com/faintonce) 的 [OpenRevo](https://github.com/faintonce/open-revo)**。  
 > 遵循 `GPL-3.0-only` 条款与开源社区共识，本项目延续 `GPL-3.0-only` 许可证并明确说明主要改动：使用原生双进程架构（无头 Rust D-Bus 托盘守护进程 + 按需启停的 C++20 Wayland/X11 Cairo 界面）替代原有的 WebKitGTK/Tauri 前端，并新增 AMD PBO / Curve Optimizer 与 SMU 调优、NVIDIA RTX 功耗墙与锁频、内置风扇曲线与 EC 校准、任务/硬件监控视图、配置预设及多桌面环境适配。完整致谢见文末 [许可证与致谢](#许可证与致谢)。
 
+> **AI 参与开发与人工验证声明**  
+> 本软件由 AI 高度参与开发，并开放接受人工验证、代码审查与社区实测。由于 RevoCtrl 会直接操作底层硬件接口（`sysfs`、AMD SMU、EC 控制器与 GPU），建议在长期日常使用前结合自身硬件环境充分核验，也欢迎开发者共同审阅源码并提交改进。
+
 ---
 
 ## 界面预览
@@ -25,13 +28,26 @@
 
 ---
 
-## 首个验证机型与未测试版本声明
+## 硬件兼容性、首个验证机型与未测试版本声明
 
 ### 首个验证机型
 - **机型**：**机械革命 苍龙 16 Ultra**（`CANGLONG Series`）
 - **处理器**：AMD Ryzen 9 9955HX3D（16 核 32 线程，Granite Ridge Zen 5）
 - **显卡**：NVIDIA GeForce RTX 5090 Laptop GPU
 - **验证环境**：Ubuntu 24.04 / 26.04 LTS（`x86_64`）、KDE Plasma、`tuxedo_io`（`0.3.9`）、`ryzen_smu`（`0.1.7`）、NVIDIA 专有驱动
+
+### 跨模具与非 AMD 平台兼容性说明
+
+#### 1. 非机械革命模具（其他品牌/模具）
+- **灯光控制（不兼容）**：`src/lighting.rs` 硬编码匹配了 ITE 8291/8233 的 USB HID 设备（`048d:600b` / `048d:7001`）及特定的 `report_descriptor`，仅支持搭载同款 ITE 控制器的机械革命 / 同方（Tongfang）/ Uniwill 模具，其他模具无法识别。
+- **风扇控制（部分兼容）**：`src/fan.rs` 按以下优先级自动回退：
+  1. `/dev/tuxedo_io`（Uniwill / 机械革命专用，见 `src/tuxedo.rs`）；
+  2. **标准内核 `hwmon` PWM 节点（`/sys/class/hwmon`）**：只要目标笔记本的内核驱动暴露了标准 `hwmon` PWM 接口即可通用控制；
+  3. **`ec_sys` debugfs（`/sys/kernel/debug/ec/ec0/io`，见 `src/fan_ec.rs`）**：需在 `/etc/revo-ctrl/fan-ec` 手动提供对应机型的 EC 寄存器配置。
+
+#### 2. 非 AMD CPU（如 Intel 平台）
+- **通用调校（兼容）**：`src/tuning.rs` 中的 CPU 频率 / 调速器（governor）/ EPP / Boost、标准内核 `powercap` RAPL 功耗限制（`/sys/class/powercap`）以及 NVIDIA GPU 调校均基于通用 Linux 接口，Intel CPU 可正常使用。
+- **AMD 专属调校（不兼容）**：`src/tuning.rs` 中的 SMU 与功耗高级调校（以及 `src/pbo.rs` 中的 PBO / Curve Optimizer）依赖 `ryzen_smu` 内核驱动（`/sys/kernel/ryzen_smu_drv`）或 `ryzenadj` / `ryzenadj-ng` 工具，在非 AMD 平台上会检测为不可用。
 
 ### 未测试环境与版本声明
 - **Fedora / RHEL / Rocky（`dnf`）**、**Arch / Manjaro（`pacman`）**、**openSUSE（`zypper`）** 以及较旧的 **`glibc < 2.39` 发行版**（如 Ubuntu 22.04、Debian 12、Rocky 9）的安装脚本均按对应发行版标准包规范编写，**但尚未在实机裸机环境中逐一验证**。
@@ -204,7 +220,7 @@ CPU/GPU 调优、AMD PBO/SMU、风扇守护进程及进程优先级调整需要�
   <img src="docs/screenshots/card-lighting.png" alt="RGB 灯光控制卡片" width="540" />
 </p>
 
-- 直接通过 USB HID 识别 ITE 控制器（`048d:600b`、`048d:7001`），支持 **键盘背光（Keyboard）**、**A面 Logo（Lid Logo）** 与 **前置灯带（Front Light Bar）** 分区控制。
+- 直接通过 USB HID 识别 ITE 8291/8233 控制器（`048d:600b`、`048d:7001`，适用于搭载同款 ITE 控制器的机械革命 / 同方 / Uniwill 模具），支持 **键盘背光（Keyboard）**、**A面 Logo（Lid Logo）** 与 **前置灯带（Front Light Bar）** 分区控制。
 - 提供亮度调节、**10 余种灯效**（常亮、呼吸、波浪、按键响应、彩虹、涟漪、跑马灯、雨滴、极光、烟花、关闭）、预设调色板以及 **速度与方向** 调节。
 
 ### 10. 内核传感器面板（Kernel Sensors）
