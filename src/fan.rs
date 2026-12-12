@@ -9,9 +9,10 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
+    io::{self, BufReader, Seek, SeekFrom, Write},
     os::unix::{
-        fs::PermissionsExt,
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -36,6 +37,7 @@ pub const TEMP_MAX: i32 = 105;
 
 pub const SOCKET: &str = "/run/revo-ctrl/fan.sock";
 pub const PID_FILE: &str = "/run/revo-ctrl/fan.pid";
+const ROOT_EC_PROFILE: &str = "/etc/revo-ctrl/fan-ec";
 
 const NO_PWM_HINT: &str =
     "No hwmon PWM or tuxedo_io fan node available; EC controls fans unless ec_sys is enabled.";
@@ -79,7 +81,6 @@ pub enum Request {
     FanRestore,
     FanEcDump,
     FanEcApply {
-        profile: fan_ec::Profile,
         #[serde(default)]
         points: Vec<Point>,
         #[serde(default)]
@@ -834,11 +835,13 @@ impl Session {
                 None => self.report(Some("EC channel is not open")),
             },
             Request::FanEcApply {
-                profile,
                 points,
                 source,
                 duty,
-            } => self.ec_take_over(profile, points, source, duty),
+            } => match read_root_ec_profile() {
+                Ok(profile) => self.ec_take_over(profile, points, source, duty),
+                Err(error) => self.report(Some(&error)),
+            },
             Request::FanEcRestore => {
                 self.ec_restore();
                 self.report(Some("Restored EC fan registers"))
@@ -965,21 +968,61 @@ impl Session {
             }
             let _ = fs::remove_file(socket);
         }
+        let stale_pid = Path::new(PID_FILE).exists();
+        if stale_pid {
+            // Previous fan daemon exited without cleanup; restore firmware control before serving.
+            self.restore_all();
+        }
         let listener = UnixListener::bind(socket)?;
-        let _ = fs::set_permissions(socket, fs::Permissions::from_mode(0o666));
+        let allowed_uid = if unsafe { libc::geteuid() } == 0 {
+            std::env::var("PKEXEC_UID")
+                .ok()
+                .and_then(|v| v.parse::<libc::uid_t>().ok())
+                .filter(|&uid| uid != 0)
+        } else {
+            None
+        };
+        if let Some(uid) = allowed_uid {
+            let gid = unsafe {
+                let entry = libc::getpwuid(uid);
+                if entry.is_null() {
+                    u32::MAX as libc::gid_t
+                } else {
+                    (*entry).pw_gid
+                }
+            };
+            if let Ok(c_path) = std::ffi::CString::new(socket.to_string_lossy().as_bytes()) {
+                let _ = unsafe { libc::chown(c_path.as_ptr(), uid, gid) };
+            }
+        }
+        let _ = fs::set_permissions(socket, fs::Permissions::from_mode(0o600));
         let _ = fs::write(PID_FILE, std::process::id().to_string());
 
         let (sender, requests) = mpsc::channel::<(Request, Sender<Value>)>();
+        let expected_uid = allowed_uid.unwrap_or_else(|| unsafe { libc::geteuid() });
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let mut line = String::new();
+                if !peer_authorized(&stream, expected_uid) {
+                    continue;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
                 let mut reader = BufReader::new(match stream.try_clone() {
                     Ok(handle) => handle,
                     Err(_) => continue,
                 });
-                if reader.read_line(&mut line).is_err() {
-                    continue;
-                }
+                let bytes = match linux::request_line(&mut reader) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        let _ = writeln!(
+                            &mut &stream,
+                            "{}",
+                            json!({ "error": format!("Invalid fan request: {error}") })
+                        );
+                        continue;
+                    }
+                };
+                let line = String::from_utf8_lossy(&bytes);
                 let request = match serde_json::from_str::<Request>(line.trim()) {
                     Ok(request) => request,
                     Err(error) => {
@@ -1044,11 +1087,19 @@ pub fn ask_at(socket: &Path, request: &Value) -> Result<Value, String> {
     stream
         .write_all(format!("{request}\n").as_bytes())
         .map_err(|error| error.to_string())?;
+    use std::io::{BufRead, Read};
+    const MAX_REPLY: u64 = 65_536;
+    let mut reader = BufReader::new(stream).take(MAX_REPLY + 1);
     let mut text = String::new();
-    let mut reader = BufReader::new(stream);
-    reader
+    let n = reader
         .read_line(&mut text)
         .map_err(|error| error.to_string())?;
+    if n == 0 {
+        return Err("Fan daemon closed connection without reply".to_owned());
+    }
+    if text.len() as u64 > MAX_REPLY || !text.ends_with('\n') {
+        return Err("Fan daemon reply exceeded size limit".to_owned());
+    }
     serde_json::from_str(&text).map_err(|error| format!("Failed parsing fan reply: {error}"))
 }
 
@@ -1107,6 +1158,7 @@ pub fn parse_profile(text: &str) -> Result<fan_ec::Profile, String> {
     Ok(profile)
 }
 
+#[allow(dead_code)]
 fn profile_or_hint() -> Result<fan_ec::Profile, String> {
     let text = read_profile_text()
         .ok_or("No EC offsets configured; calibrate EC registers first (e.g. 2C,,1,0,2E,FF)")?;
@@ -1147,6 +1199,49 @@ fn first_channel(status: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn peer_authorized(stream: &UnixStream, expected_uid: libc::uid_t) -> bool {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    rc == 0 && (cred.uid == 0 || cred.uid == expected_uid)
+}
+
+fn read_root_ec_profile() -> Result<fan_ec::Profile, String> {
+    use std::io::Read;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(ROOT_EC_PROFILE)
+        .map_err(|_| {
+            format!(
+                "EC profile must be configured in root-owned {ROOT_EC_PROFILE} (e.g. 2C,,1,0,2E,FF)"
+            )
+        })?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+        return Err(format!(
+            "{ROOT_EC_PROFILE} must be a regular root-owned file not writable by group/others"
+        ));
+    }
+    let mut buf = String::new();
+    file.take(4096)
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("Failed reading {ROOT_EC_PROFILE}: {e}"))?;
+    let text = buf.trim();
+    if text.is_empty() {
+        return Err(format!("{ROOT_EC_PROFILE} is empty"));
+    }
+    parse_profile(text)
+}
+
 pub fn cli_set(percent: u8) -> Result<Value, String> {
     let duty = percent.min(100);
     let status = status();
@@ -1154,7 +1249,6 @@ pub fn cli_set(percent: u8) -> Result<Value, String> {
         Some(channel) => json!({"action": "fan_manual", "channel": channel, "duty": duty}),
         None => json!({
             "action": "fan_ec_apply",
-            "profile": profile_or_hint()?,
             "duty": duty,
         }),
     };
@@ -1180,7 +1274,6 @@ pub fn cli_curve(spec: &str, source: &str) -> Result<Value, String> {
         }),
         None => json!({
             "action": "fan_ec_apply",
-            "profile": profile_or_hint()?,
             "points": points,
             "source": source,
         }),
@@ -1285,5 +1378,14 @@ mod tests {
         assert_eq!(raw_duty(100), 255);
         assert_eq!(percent(255), 100);
         assert_eq!(percent(128), 50);
+    }
+
+    #[test]
+    fn fan_ec_apply_does_not_accept_wire_profile() {
+        let req: Request = serde_json::from_str(
+            r#"{"action":"fan_ec_apply","profile":{"duty":44},"duty":50}"#,
+        )
+        .unwrap();
+        assert!(matches!(req, Request::FanEcApply { duty: Some(50), .. }));
     }
 }

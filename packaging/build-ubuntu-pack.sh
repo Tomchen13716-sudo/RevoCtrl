@@ -8,7 +8,7 @@ PACK_NAME="revo-ctrl-${VERSION}-ubuntu-x86_64-setup"
 ARCHIVE_PATH="$OUT_DIR/${PACK_NAME}.tar.gz"
 
 echo "[1/3] Building Rust release binaries..."
-(cd "$ROOT_DIR" && (cargo build --release --locked --offline 2>/dev/null || cargo build --release --locked 2>/dev/null || cargo build --release))
+(cd "$ROOT_DIR" && (cargo build --release --locked --offline || cargo build --release --locked))
 
 echo "[2/3] Building native Wayland/X11 Cairo C++20 UI (release)..."
 cmake -B "$ROOT_DIR/ui/build" -S "$ROOT_DIR/ui" -DCMAKE_BUILD_TYPE=Release >/dev/null

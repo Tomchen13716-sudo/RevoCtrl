@@ -30,6 +30,8 @@ struct SmuProfile {
     edc: u32,
     chtc: u32,
     rsp_smn: Option<u32>,
+    co_min: i32,
+    co_max: i32,
 }
 
 fn smu_profile(codename: u32) -> SmuProfile {
@@ -49,6 +51,8 @@ fn smu_profile(codename: u32) -> SmuProfile {
             edc: 0x58,
             chtc: 0x59,
             rsp_smn: Some(0x03B1_0570),
+            co_min: -50,
+            co_max: 30,
         },
         // Zen 2 / Zen 3 desktop (Matisse, Vermeer)
         4 | 12 => SmuProfile {
@@ -65,6 +69,8 @@ fn smu_profile(codename: u32) -> SmuProfile {
             edc: 0x55,
             chtc: 0x56,
             rsp_smn: Some(0x03B1_0570),
+            co_min: -30,
+            co_max: 30,
         },
         // Zen 3+ / 4 / 5 mobile APUs (Rembrandt, Phoenix, HawkPoint, StrixPoint/Halo)
         11 | 14 | 21 | 22 | 24 | 26 => SmuProfile {
@@ -87,6 +93,8 @@ fn smu_profile(codename: u32) -> SmuProfile {
             edc: 0x3A,
             chtc: 0x37,
             rsp_smn: Some(0x03B1_0A80),
+            co_min: if matches!(codename, 21 | 22 | 24 | 26) { -50 } else { -30 },
+            co_max: 30,
         },
         _ => SmuProfile {
             get_co: None,
@@ -106,6 +114,8 @@ fn smu_profile(codename: u32) -> SmuProfile {
                 1 | 5 | 9 | 10 | 15 | 18 | 19 => Some(0x03B1_0570),
                 _ => None,
             },
+            co_min: -30,
+            co_max: 30,
         },
     }
 }
@@ -316,6 +326,12 @@ pub fn status() -> Value {
     let codename_id = read_codename_id();
     let codename = codename_id.map(codename_name).unwrap_or("Unavailable");
     let cores = physical_core_count();
+    let (co_min, co_max) = codename_id
+        .map(|id| {
+            let p = smu_profile(id);
+            (p.co_min, p.co_max)
+        })
+        .unwrap_or((-30, 30));
     json!({
         "available": driver && rsmu,
         "driver": driver,
@@ -324,8 +340,8 @@ pub fn status() -> Value {
         "codename": codename,
         "version": linux::text(dir.join("version")).map(|s| s.trim().to_owned()),
         "physical_cores": cores,
-        "co_min": -50,
-        "co_max": 30,
+        "co_min": co_min,
+        "co_max": co_max,
     })
 }
 
@@ -479,8 +495,8 @@ pub struct PboConfig {
 }
 
 fn set_co_single(codename: u32, core: usize, offset: i32, slots: &[(u32, u32)]) -> Result<(), String> {
-    let clamped = offset.clamp(-50, 30) as i16 as u16 as u32;
     let prof = smu_profile(codename);
+    let clamped = offset.clamp(prof.co_min, prof.co_max) as i16 as u16 as u32;
     let mask = encode_core_mask(codename, core, slots);
     let cmd = prof.set_co.ok_or_else(|| "CO write unsupported on this CPU".to_owned())?;
     let (status, _) = if prof.two_arg_co {

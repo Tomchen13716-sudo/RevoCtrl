@@ -720,8 +720,17 @@ impl Drop for Cooler {
 const SOCKET_NAME: &str = "revo-ctrl-cooler.sock";
 
 pub fn socket_path() -> std::path::PathBuf {
-    let base = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_owned());
-    std::path::PathBuf::from(base).join(SOCKET_NAME)
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        if !xdg.is_empty() {
+            return std::path::PathBuf::from(xdg).join(SOCKET_NAME);
+        }
+    }
+    let uid = unsafe { libc::geteuid() };
+    let run_user = std::path::PathBuf::from(format!("/run/user/{uid}"));
+    if run_user.is_dir() {
+        return run_user.join(SOCKET_NAME);
+    }
+    crate::linux::config_home().join("revo-ctrl").join(SOCKET_NAME)
 }
 
 fn serve(mut cooler: Cooler, socket: &std::path::Path) -> Result<(), String> {
@@ -731,6 +740,10 @@ fn serve(mut cooler: Cooler, socket: &std::path::Path) -> Result<(), String> {
     }
     let listener = std::os::unix::net::UnixListener::bind(socket)
         .map_err(|error| format!("Cannot bind {}: {error}", socket.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+    }
     listener
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
@@ -738,12 +751,13 @@ fn serve(mut cooler: Cooler, socket: &std::path::Path) -> Result<(), String> {
     while running {
         match listener.accept() {
             Ok((stream, _)) => {
-                use std::io::{BufRead, BufReader, Write};
+                use std::io::{BufReader, Write};
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
-                let mut line = String::new();
-                if BufReader::new(&stream).read_line(&mut line).is_err() {
+                let mut reader = BufReader::new(&stream);
+                let Ok(Some(bytes)) = crate::linux::request_line(&mut reader) else {
                     continue;
-                }
+                };
+                let line = String::from_utf8_lossy(&bytes);
                 let value: Value = serde_json::from_str(line.trim()).unwrap_or_else(|_| json!({}));
                 let action = value.get("action").and_then(Value::as_str).unwrap_or("list");
                 let reply = if action == "stop" {

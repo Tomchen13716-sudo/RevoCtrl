@@ -26,6 +26,7 @@ fn reply(service: Service, kind: &'static str, data: Value) -> io::Result<()> {
 }
 
 pub fn run() -> io::Result<()> {
+    // Must open hardware fds while still root before dropping pkexec privileges.
     let mut lighting = lighting::Session::open();
     let turbo = turbo::Session::open();
     let fan = fan::Session::open();

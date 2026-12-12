@@ -9,7 +9,7 @@
  */
 polkit.addRule(function (action, subject) {
     var SYSTEM = /^\/usr\/(local\/)?libexec\/revo-ctrl\/revo-ctrl-hw$/;
-    var MODES = /^--(tuning-apply|controls-session|lighting-session|turbo-session|pbo-read|pbo-apply|fan-daemon)(\s|$)/;
+    var MODES = /^--(tuning-apply|controls-session|lighting-session|turbo-session|pbo-read|pbo-apply|fan-daemon|renice)(\s|$)/;
 
     if (action.id != "app.revo.ctrl.hw" &&
         action.id.indexOf("app.revo.ctrl.hw.") !== 0 &&

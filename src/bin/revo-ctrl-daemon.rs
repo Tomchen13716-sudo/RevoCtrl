@@ -37,8 +37,20 @@ fn runtime_socket_path() -> PathBuf {
             return PathBuf::from(custom);
         }
     }
-    let base = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_owned());
-    PathBuf::from(base).join("revo-ctrl.sock")
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("revo-ctrl.sock");
+        }
+    }
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 {
+        return PathBuf::from("/run/revo-ctrl/revo-ctrl.sock");
+    }
+    let run_user = PathBuf::from(format!("/run/user/{uid}"));
+    if run_user.is_dir() {
+        return run_user.join("revo-ctrl.sock");
+    }
+    linux::config_home().join("revo-ctrl").join("revo-ctrl.sock")
 }
 
 fn boot_id() -> String {
@@ -1794,6 +1806,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
+    }
+    eprintln!("revo-ctrl-daemon listening on {}", sock.display());
     let _ = listener.set_nonblocking(true);
 
     let prefs = load_ui_prefs();

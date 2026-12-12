@@ -152,15 +152,42 @@ private:
                     case 't': out.push_back('\t'); break;
                     case 'u': {
                         if (i + 4 > s.size()) throw std::runtime_error("Bad unicode");
-                        unsigned cp = std::strtoul(s.substr(i, 4).c_str(), nullptr, 16);
+                        auto parse_hex4 = [&](size_t pos) -> unsigned {
+                            unsigned val = 0;
+                            for (size_t k = 0; k < 4; ++k) {
+                                unsigned char ch = static_cast<unsigned char>(s[pos + k]);
+                                if (!std::isxdigit(ch)) throw std::runtime_error("Invalid unicode hex");
+                                val = (val << 4) | (ch >= 'a' ? (ch - 'a' + 10) : ch >= 'A' ? (ch - 'A' + 10) : (ch - '0'));
+                            }
+                            return val;
+                        };
+                        unsigned cp = parse_hex4(i);
                         i += 4;
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (i + 6 > s.size() || s[i] != '\\' || s[i + 1] != 'u') {
+                                throw std::runtime_error("Lone high surrogate");
+                            }
+                            unsigned low = parse_hex4(i + 2);
+                            if (low < 0xDC00 || low > 0xDFFF) {
+                                throw std::runtime_error("Invalid low surrogate");
+                            }
+                            i += 6;
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            throw std::runtime_error("Lone low surrogate");
+                        }
                         if (cp < 0x80) {
                             out.push_back(static_cast<char>(cp));
                         } else if (cp < 0x800) {
                             out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
                             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        } else {
+                        } else if (cp < 0x10000) {
                             out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        } else {
+                            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
                             out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
                             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
                         }
@@ -175,7 +202,10 @@ private:
         throw std::runtime_error("Unterminated string");
     }
 
-    static Json parse_value(const std::string& s, size_t& i) {
+    static constexpr int MAX_DEPTH = 64;
+
+    static Json parse_value(const std::string& s, size_t& i, int depth = 0) {
+        if (depth >= MAX_DEPTH) throw std::runtime_error("JSON nesting too deep");
         skip_ws(s, i);
         if (i >= s.size()) throw std::runtime_error("Unexpected EOF");
         char c = s[i];
@@ -191,7 +221,7 @@ private:
                 skip_ws(s, i);
                 if (i >= s.size() || s[i] != ':') throw std::runtime_error("Expected ':'");
                 ++i;
-                obj.emplace(std::move(key), parse_value(s, i));
+                obj.emplace(std::move(key), parse_value(s, i, depth + 1));
                 skip_ws(s, i);
                 if (i >= s.size()) throw std::runtime_error("Expected '}'");
                 if (s[i] == '}') { ++i; break; }
@@ -206,7 +236,7 @@ private:
             skip_ws(s, i);
             if (i < s.size() && s[i] == ']') { ++i; return Json(std::move(arr)); }
             while (true) {
-                arr.push_back(parse_value(s, i));
+                arr.push_back(parse_value(s, i, depth + 1));
                 skip_ws(s, i);
                 if (i >= s.size()) throw std::runtime_error("Expected ']'");
                 if (s[i] == ']') { ++i; break; }
@@ -268,7 +298,7 @@ private:
                 out += buf;
             } else {
                 char buf[48];
-                std::snprintf(buf, sizeof(buf), "%.6g", v);
+                std::snprintf(buf, sizeof(buf), "%.17g", v);
                 out += buf;
             }
         } else if (is_str()) {

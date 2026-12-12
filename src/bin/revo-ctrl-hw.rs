@@ -148,6 +148,23 @@ fn main() -> ExitCode {
                 "--pbo-status" => Ok(pbo::status()),
                 "--pbo-read" => pbo::read_hardware().boxed(),
                 "--pbo-apply" => pbo::apply_config(&arg).boxed(),
+                "--renice" => arg
+                    .parse::<i32>()
+                    .map_err(|_| -> Boxed { format!("Invalid nice value: {arg}").into() })
+                    .map(|raw| {
+                        let nice = raw.clamp(-20, 19);
+                        let mut updated = 0usize;
+                        for raw_pid in args.iter().skip(2) {
+                            let Ok(pid) = raw_pid.parse::<i32>() else { continue };
+                            if pid <= 1 {
+                                continue;
+                            }
+                            if unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) } == 0 {
+                                updated += 1;
+                            }
+                        }
+                        serde_json::json!({ "ok": true, "nice": nice, "updated": updated })
+                    }),
                 "--smu-send" => number(&arg).and_then(|message| {
                     let mut words: Vec<u32> = Vec::new();
                     for word in &args[2..] {

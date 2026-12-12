@@ -804,10 +804,52 @@ void test_sys_monitor_and_monitor_view() {
     cairo_surface_destroy(surf);
 }
 
+void test_json_hardening() {
+    // Depth limit (64) must throw rather than overflow stack
+    std::string deep(80, '[');
+    deep += std::string(80, ']');
+    bool threw = false;
+    try {
+        rc::Json::parse(deep);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // Invalid hex in \u escape must throw
+    threw = false;
+    try {
+        rc::Json::parse("\"\\uZZZZ\"");
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // Lone surrogate must throw
+    threw = false;
+    try {
+        rc::Json::parse("\"\\uD800\"");
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // Valid surrogate pair must decode to UTF-8
+    auto emoji = rc::Json::parse("\"\\uD83D\\uDE00\"");
+    CHECK(emoji.as_str() == "\xF0\x9F\x98\x80");
+
+    // Round-trip double precision
+    double pi = 3.141592653589793;
+    auto dumped = rc::Json(pi).dump();
+    auto parsed = rc::Json::parse(dumped);
+    CHECK_NEAR(parsed.as_num(), pi, 1e-15);
+}
+
 } // namespace
 
 int main() {
     test_json();
+    test_json_hardening();
     test_i18n();
     test_state();
     test_text_engine_lazy_cjk_and_metrics();

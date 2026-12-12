@@ -8,7 +8,7 @@ APP_DIR="$HOME/.local/share/applications"
 ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
 
 echo "[1/4] Building Rust daemon & hardware helper (release)..."
-(cd "$ROOT_DIR" && cargo build --release --offline 2>/dev/null || cargo build --release)
+(cd "$ROOT_DIR" && (cargo build --release --locked --offline || cargo build --release --locked))
 
 echo "[2/4] Building native Wayland/X11 Cairo C++20 UI (release)..."
 cmake -B "$ROOT_DIR/ui/build" -S "$ROOT_DIR/ui" -DCMAKE_BUILD_TYPE=Release >/dev/null

@@ -1241,8 +1241,21 @@ static void setup_actions(AppContext* ctx) {
 
     a.elevate_priority = [ctx](std::vector<int> pids, int nice_val, const std::string& label) {
         if (pids.empty() || !ctx->backend) return;
-        std::thread([ctx, pids = std::move(pids), nice_val, label]() {
-            std::vector<std::string> args = {"pkexec", "renice", "-n", std::to_string(nice_val), "-p"};
+        std::string exe_dir = ctx->exe_dir;
+        std::thread([ctx, pids = std::move(pids), nice_val, label, exe_dir = std::move(exe_dir)]() {
+            std::string hw;
+            if (!exe_dir.empty()) {
+                std::string sibling = exe_dir + "/revo-ctrl-hw";
+                if (::access(sibling.c_str(), X_OK) == 0) hw = std::move(sibling);
+            }
+            if (hw.empty() && ::access("/usr/local/libexec/revo-ctrl/revo-ctrl-hw", X_OK) == 0) {
+                hw = "/usr/local/libexec/revo-ctrl/revo-ctrl-hw";
+            }
+            if (hw.empty() && ::access("/usr/libexec/revo-ctrl/revo-ctrl-hw", X_OK) == 0) {
+                hw = "/usr/libexec/revo-ctrl/revo-ctrl-hw";
+            }
+            if (hw.empty()) hw = "revo-ctrl-hw";
+            std::vector<std::string> args = {"pkexec", hw, "--renice", std::to_string(nice_val)};
             for (int p : pids) {
                 if (p > 1) args.push_back(std::to_string(p));
             }

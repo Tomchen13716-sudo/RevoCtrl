@@ -26,7 +26,7 @@ pub fn find_bin(name: &str, trusted_dirs: &[&str], search_path: bool) -> Option<
             return Some(candidate);
         }
     }
-    if search_path {
+    if search_path && unsafe { libc::geteuid() } != 0 {
         if let Some(paths) = env::var_os("PATH") {
             for dir in env::split_paths(&paths) {
                 let candidate = dir.join(name);

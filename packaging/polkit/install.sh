@@ -17,7 +17,7 @@ if [ "${1:-}" = "--local" ]; then
 /* Local developer rule for RevoCtrl (~/.local/opt/revo-ctrl). */
 polkit.addRule(function (action, subject) {
     var LOCAL = /^\/home\/[^/]+\/\.local\/opt\/revo-ctrl\/revo-ctrl-hw$/;
-    var MODES = /^--(tuning-apply|controls-session|lighting-session|turbo-session|pbo-read|pbo-apply|fan-daemon)(\s|$)/;
+    var MODES = /^--(tuning-apply|controls-session|lighting-session|turbo-session|pbo-read|pbo-apply|fan-daemon|renice)(\s|$)/;
     if (action.id != "org.freedesktop.policykit.exec")
         return polkit.Result.NOT_HANDLED;
     if (!(subject.user == "$target_user" && subject.local && subject.active))

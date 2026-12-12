@@ -115,7 +115,7 @@ fn ensure() -> Result<(), String> {
         return Ok(());
     }
     if !Path::new("/sys/kernel/debug/ec").exists() {
-        if let Some(mount) = crate::linux::find_bin("mount", &["/usr/bin", "/bin"], true) {
+        if let Some(mount) = crate::linux::find_bin("mount", &["/usr/bin", "/bin"], false) {
             let _ = Command::new(mount)
                 .args(["-t", "debugfs", "none", "/sys/kernel/debug"])
                 .stdout(Stdio::null())
@@ -126,7 +126,7 @@ fn ensure() -> Result<(), String> {
     if let Some(modprobe) = crate::linux::find_bin(
         "modprobe",
         &["/usr/sbin", "/sbin", "/usr/bin", "/bin"],
-        true,
+        false,
     ) {
         let _ = Command::new(modprobe)
             .args(["ec_sys", "write_support=1"])

@@ -248,6 +248,7 @@ fn monitor(
 }
 
 pub fn run() -> io::Result<()> {
+    // Must open sysfs fd while still root before dropping pkexec privileges.
     let mut session = Session::open()?;
     drop_pkexec_privileges()?;
     session.read()?;

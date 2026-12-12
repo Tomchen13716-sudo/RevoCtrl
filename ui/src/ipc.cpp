@@ -1,5 +1,6 @@
 #include "ipc.hpp"
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -28,7 +29,9 @@ int connect_unix_socket(const std::string& path, bool nonblocking) {
     std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
 
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        int saved = errno;
         ::close(fd);
+        errno = saved;
         return -1;
     }
 
@@ -103,12 +106,28 @@ void sleep_ms(int ms) {
     while (::nanosleep(&ts, &ts) < 0 && errno == EINTR) {}
 }
 
+std::string runtime_base_dir() {
+    const char* xdg = std::getenv("XDG_RUNTIME_DIR");
+    if (xdg && *xdg) return xdg;
+    uid_t uid = ::geteuid();
+    if (uid == 0) {
+        std::error_code ec;
+        std::filesystem::create_directories("/run/revo-ctrl", ec);
+        return "/run/revo-ctrl";
+    }
+    std::string run_user = "/run/user/" + std::to_string(uid);
+    std::error_code ec;
+    if (std::filesystem::is_directory(run_user, ec)) return run_user;
+    const char* home = std::getenv("HOME");
+    std::string fallback = (home && *home) ? (std::string(home) + "/.config/revo-ctrl") : "/run/revo-ctrl";
+    std::filesystem::create_directories(fallback, ec);
+    return fallback;
+}
+
 std::string default_lock_path() {
     const char* custom = std::getenv("REVO_CTRL_UI_LOCK");
     if (custom && *custom) return custom;
-    const char* xdg = std::getenv("XDG_RUNTIME_DIR");
-    std::string base = (xdg && *xdg) ? xdg : "/tmp";
-    return base + "/revo-ctrl-ui.lock";
+    return runtime_base_dir() + "/revo-ctrl-ui.lock";
 }
 
 } // namespace
@@ -116,9 +135,7 @@ std::string default_lock_path() {
 std::string IpcClient::default_socket_path() {
     const char* custom = std::getenv("REVO_CTRL_SOCK");
     if (custom && *custom) return custom;
-    const char* xdg = std::getenv("XDG_RUNTIME_DIR");
-    std::string base = (xdg && *xdg) ? xdg : "/tmp";
-    return base + "/revo-ctrl.sock";
+    return runtime_base_dir() + "/revo-ctrl.sock";
 }
 
 std::string IpcClient::effective_socket_path() const {
@@ -167,7 +184,10 @@ void IpcClient::fail_pending(const std::string& error) {
 bool IpcClient::open_connection(const std::string& path) {
     if (fd_ >= 0) return true;
     int fd = connect_unix_socket(path, true);
-    if (fd < 0) return false;
+    if (fd < 0) {
+        std::fprintf(stderr, "revo-ctrl-ui: connect to %s failed (%s)\n", path.c_str(), std::strerror(errno));
+        return false;
+    }
     fd_ = fd;
     if (watch_fd_cb_) {
         watch_fd_cb_(fd_, [this]() { on_readable(); });

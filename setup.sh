@@ -288,7 +288,7 @@ if [[ "$MODE" == "source" ]]; then
         exit 1
     fi
     info "Building Rust daemon & hardware helper (release)..."
-    (cd "$ROOT_DIR" && (cargo build --release --locked --offline 2>/dev/null || cargo build --release --locked 2>/dev/null || cargo build --release))
+    (cd "$ROOT_DIR" && (cargo build --release --locked --offline || cargo build --release --locked))
     info "Building native Wayland/X11 Cairo C++20 UI (release)..."
     cmake -B "$ROOT_DIR/ui/build" -S "$ROOT_DIR/ui" -DCMAKE_BUILD_TYPE=Release >/dev/null
     cmake --build "$ROOT_DIR/ui/build" -j
@@ -318,10 +318,15 @@ done
 ok "Verified binary runtime libraries."
 
 # 4. Stop existing instances & install system-wide
-if pgrep -x revo-ctrl-ui >/dev/null 2>&1 || pgrep -f '(^|/)revo-ctrl-daemon(\s|$)' >/dev/null 2>&1; then
+if pgrep -x revo-ctrl-ui >/dev/null 2>&1 || pgrep -x revo-ctrl-daemo >/dev/null 2>&1; then
     info "Stopping running RevoCtrl instances before upgrading..."
     pkill -x revo-ctrl-ui 2>/dev/null || true
-    pkill -f '(^|/)revo-ctrl-daemon(\s|$)' 2>/dev/null || true
+    for p in /proc/[0-9]*; do
+        [ -r "$p/exe" ] || continue
+        case "$(readlink "$p/exe" 2>/dev/null)" in
+            */revo-ctrl-daemon) kill "${p##*/}" 2>/dev/null || true ;;
+        esac
+    done
     sleep 0.5
 fi
 

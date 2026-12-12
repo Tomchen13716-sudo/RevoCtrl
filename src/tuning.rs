@@ -5,8 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
-    os::unix::io::AsRawFd,
+    io::{self, Read, Write},
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -518,8 +521,21 @@ impl Report {
     }
 }
 
+fn valid_sysfs_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains('/')
+        && !id.contains('\\')
+        && id != "."
+        && id != ".."
+        && !id.contains("..")
+}
+
 fn apply_cpu(request: &CpuRequest, report: &mut Report) {
     for policy in &request.policies {
+        if !valid_sysfs_id(&policy.id) {
+            report.record(&format!("cpu/{}", policy.id), Err("Invalid policy id".to_owned()));
+            continue;
+        }
         let dir = sys(&format!("{CPU_FREQ_DIR}/{}", policy.id));
         if !dir.is_dir() {
             report.record(
@@ -605,6 +621,10 @@ fn apply_cpu(request: &CpuRequest, report: &mut Report) {
 
 fn apply_power(request: &PowerRequest, report: &mut Report) {
     for domain in &request.domains {
+        if !valid_sysfs_id(&domain.id) {
+            report.record(&format!("power/{}", domain.id), Err("Invalid domain id".to_owned()));
+            continue;
+        }
         let dir = sys(&format!("{POWERCAP_DIR}/{}", domain.id));
         if !dir.is_dir() {
             report.record(
@@ -647,6 +667,13 @@ const GPU_POWER_TICK: Duration = Duration::from_secs(1);
 /// Only re-apply the clock lock when the cap moves this much.
 const GPU_CLOCK_DEADBAND_MHZ: u64 = 20;
 
+fn runtime_uid() -> u32 {
+    std::env::var("PKEXEC_UID")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or_else(|| unsafe { libc::geteuid() })
+}
+
 fn runtime_state_dir() -> PathBuf {
     // pkexec scrubs XDG_RUNTIME_DIR; the helper must land in the caller's runtime dir.
     if std::env::var_os("PKEXEC_UID").is_none() {
@@ -657,16 +684,15 @@ fn runtime_state_dir() -> PathBuf {
             return dir.join("revo-ctrl");
         }
     }
-    let uid = std::env::var("PKEXEC_UID")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or_else(|| unsafe { libc::geteuid() });
+    let uid = runtime_uid();
     let run_user = PathBuf::from(format!("/run/user/{uid}"));
     if run_user.is_dir() {
-        run_user.join("revo-ctrl")
-    } else {
-        PathBuf::from(format!("/tmp/revo-ctrl-runtime-{uid}"))
+        return run_user.join("revo-ctrl");
     }
+    if unsafe { libc::geteuid() } == 0 {
+        return PathBuf::from(format!("/run/revo-ctrl/runtime-{uid}"));
+    }
+    linux::config_home().join("revo-ctrl").join("runtime")
 }
 
 /// Create the runtime state dir as the invoking user so the governor and the
@@ -675,6 +701,7 @@ pub fn ensure_runtime_dir() {
     let dir = runtime_state_dir();
     if !dir.is_dir() {
         let _ = fs::create_dir_all(&dir);
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
 }
 
@@ -696,22 +723,43 @@ fn daemon_socket_path() -> PathBuf {
             return dir.join("revo-ctrl.sock");
         }
     }
-    let uid = std::env::var("PKEXEC_UID")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or_else(|| unsafe { libc::geteuid() });
+    let uid = runtime_uid();
     let run_user = PathBuf::from(format!("/run/user/{uid}"));
     if run_user.is_dir() {
-        run_user.join("revo-ctrl.sock")
-    } else {
-        PathBuf::from("/tmp/revo-ctrl.sock")
+        return run_user.join("revo-ctrl.sock");
     }
+    if unsafe { libc::geteuid() } == 0 {
+        return PathBuf::from("/run/revo-ctrl/revo-ctrl.sock");
+    }
+    linux::config_home().join("revo-ctrl").join("revo-ctrl.sock")
+}
+
+fn open_owned_no_follow(path: &Path, create: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(create).create(create).truncate(false).custom_flags(libc::O_NOFOLLOW);
+    if create {
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    let expected_uid = runtime_uid();
+    if !meta.is_file() || (meta.uid() != expected_uid && meta.uid() != 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unsafe runtime file ownership or type",
+        ));
+    }
+    Ok(file)
 }
 
 /// Watt target of the running software cap, `None` when no governor is active.
 pub fn gpu_power_target() -> Option<f64> {
-    linux::text(gpu_power_target_path())
-        .and_then(|value| value.trim().parse::<f64>().ok())
+    let file = open_owned_no_follow(&gpu_power_target_path(), false).ok()?;
+    let mut buf = String::new();
+    file.take(128).read_to_string(&mut buf).ok()?;
+    buf.trim()
+        .parse::<f64>()
+        .ok()
         .filter(|watts| watts.is_finite() && *watts > 0.0)
 }
 
@@ -727,13 +775,7 @@ fn gpu_power_target_clear() {
 }
 
 fn wait_governor_exit(timeout: Duration) {
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(gpu_power_lock_path())
-    else {
+    let Ok(file) = open_owned_no_follow(&gpu_power_lock_path(), true) else {
         return;
     };
     let start = Instant::now();
@@ -829,12 +871,7 @@ fn nvidia_ok(args: &[&str]) -> bool {
 pub fn run_power_governor(index: &str) -> Result<(), String> {
     ensure_runtime_dir();
     let lock_path = gpu_power_lock_path();
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
+    let lock = open_owned_no_follow(&lock_path, true)
         .map_err(|error| format!("{}: {error}", lock_path.display()))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         // Another governor already owns the cap.

@@ -67,10 +67,13 @@ pub struct Fans {
 }
 
 fn call(fd: c_int, request: c_ulong, value: &mut i32) -> io::Result<()> {
-    let result = unsafe { libc::ioctl(fd, request, value as *mut i32) };
+    // ioctl numbers encode size=8 (0x8008_*/0x4008_*); use an 8-byte buffer to match.
+    let mut buf: u64 = (*value as u32) as u64;
+    let result = unsafe { libc::ioctl(fd, request, &mut buf as *mut u64) };
     if result < 0 {
         return Err(io::Error::last_os_error());
     }
+    *value = (buf & 0xFFFF_FFFF) as i32;
     Ok(())
 }
 
