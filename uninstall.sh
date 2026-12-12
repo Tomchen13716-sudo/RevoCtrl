@@ -11,7 +11,12 @@ as_root() {
 
 echo "Stopping running RevoCtrl instances..."
 pkill -x revo-ctrl-ui 2>/dev/null || true
-pkill -f '(^|/)revo-ctrl-daemon(\s|$)' 2>/dev/null || true
+for p in /proc/[0-9]*; do
+    [ -r "$p/exe" ] || continue
+    case "$(readlink "$p/exe" 2>/dev/null)" in
+        */revo-ctrl-daemon) kill "${p##*/}" 2>/dev/null || true ;;
+    esac
+done
 
 echo "Removing RevoCtrl system files and authorization rules..."
 as_root rm -rf /usr/local/libexec/revo-ctrl

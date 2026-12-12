@@ -3,6 +3,8 @@
 /dist/
 *.tar.gz
 *.deb
+!releases/*.tar.gz
+!releases/*.deb
 *.zip
 .agent-teams/
 .DS_Store

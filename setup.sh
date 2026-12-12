@@ -105,8 +105,10 @@ elif command -v pacman >/dev/null 2>&1; then
     PKG_MGR="pacman"
 elif command -v dnf >/dev/null 2>&1; then
     PKG_MGR="dnf"
+elif command -v zypper >/dev/null 2>&1; then
+    PKG_MGR="zypper"
 else
-    warn "No supported package manager (apt/pacman/dnf) detected; dependencies must already be installed."
+    warn "No supported package manager (apt/pacman/dnf/zypper) detected; dependencies must already be installed."
 fi
 
 HAS_PREBUILT=0
@@ -130,25 +132,8 @@ fi
 
 if [[ "$MODE" == "prebuilt" ]]; then
     GLIBC_VER="$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || echo "0.0")"
-    PREBUILT_OK=1
     if [[ "$(printf '%s\n' "2.39" "$GLIBC_VER" | sort -V | head -n1)" != "2.39" ]]; then
-        PREBUILT_OK=0
         warn "Prebuilt binaries require glibc >= 2.39 (detected glibc $GLIBC_VER)."
-    fi
-    if (( PREBUILT_OK )); then
-        if ! "$ROOT_DIR/bin/revo-ctrl-hw" --help >/dev/null 2>&1; then
-            PREBUILT_OK=0
-            warn "Prebuilt helper binary cannot execute on this host."
-        fi
-        for b in "$ROOT_DIR/bin/revo-ctrl-daemon" "$ROOT_DIR/bin/revo-ctrl-hw" "$ROOT_DIR/bin/revo-ctrl-ui"; do
-            if ldd "$b" 2>&1 | grep -q "not found"; then
-                PREBUILT_OK=0
-                warn "Prebuilt binary $(basename "$b") is missing shared libraries on this host."
-                break
-            fi
-        done
-    fi
-    if (( ! PREBUILT_OK )); then
         if (( HAS_SOURCE )); then
             info "Switching automatically to source build for this Linux environment."
             MODE="source"
@@ -188,14 +173,14 @@ fi
 
 # 2. Check & install system dependencies
 install_deps_apt() {
-    local pkgs=(libwayland-client0 libwayland-cursor0 libxkbcommon0 libcairo2 libfreetype6 libharfbuzz0b libfontconfig1 libx11-6 libdbus-1-3)
+    local pkgs=(libwayland-client0 libwayland-cursor0 libxkbcommon0 libcairo2 libfreetype6 libharfbuzz0b libfontconfig1 libx11-6 libdbus-1-3 librsvg2-2)
     if apt-cache show pkexec >/dev/null 2>&1 && apt-cache show polkitd >/dev/null 2>&1; then
         pkgs+=(pkexec polkitd)
     else
         pkgs+=(policykit-1)
     fi
     if [[ "$MODE" == "source" ]]; then
-        pkgs+=(build-essential cmake pkg-config libwayland-dev wayland-protocols libwayland-bin libxkbcommon-dev libcairo2-dev libfreetype-dev libharfbuzz-dev libx11-dev libdbus-1-dev)
+        pkgs+=(build-essential cmake pkg-config libwayland-dev wayland-protocols libwayland-bin libxkbcommon-dev libcairo2-dev libfreetype-dev libharfbuzz-dev libx11-dev libdbus-1-dev librsvg2-dev)
         if apt-cache show libfontconfig-dev >/dev/null 2>&1; then
             pkgs+=(libfontconfig-dev)
         else
@@ -218,7 +203,7 @@ install_deps_apt() {
 }
 
 install_deps_pacman() {
-    local pkgs=(wayland libxkbcommon cairo freetype2 harfbuzz fontconfig libx11 dbus polkit)
+    local pkgs=(wayland libxkbcommon cairo freetype2 harfbuzz fontconfig libx11 dbus librsvg polkit)
     [[ "$MODE" == "source" ]] && pkgs+=(base-devel cmake pkgconf wayland-protocols)
     local missing=()
     for p in "${pkgs[@]}"; do
@@ -233,8 +218,8 @@ install_deps_pacman() {
 }
 
 install_deps_dnf() {
-    local pkgs=(wayland-client wayland-cursor libxkbcommon cairo freetype harfbuzz fontconfig libX11 dbus-libs polkit)
-    [[ "$MODE" == "source" ]] && pkgs+=(gcc-c++ cmake pkgconf-pkg-config wayland-devel wayland-protocols-devel libxkbcommon-devel cairo-devel freetype-devel harfbuzz-devel fontconfig-devel libX11-devel dbus-devel)
+    local pkgs=(wayland-client wayland-cursor libxkbcommon cairo freetype harfbuzz fontconfig libX11 dbus-libs librsvg2 polkit)
+    [[ "$MODE" == "source" ]] && pkgs+=(gcc-c++ cmake pkgconf-pkg-config wayland-devel wayland-protocols-devel libxkbcommon-devel cairo-devel freetype-devel harfbuzz-devel fontconfig-devel libX11-devel dbus-devel librsvg2-devel)
     local missing=()
     for p in "${pkgs[@]}"; do
         rpm -q "$p" >/dev/null 2>&1 || missing+=("$p")
@@ -247,10 +232,26 @@ install_deps_dnf() {
     fi
 }
 
+install_deps_zypper() {
+    local pkgs=(libwayland-client0 libwayland-cursor0 libxkbcommon0 libcairo2 libfreetype6 libharfbuzz0 fontconfig libX11-6 libdbus-1-3 librsvg-2-2 polkit)
+    [[ "$MODE" == "source" ]] && pkgs+=(gcc-c++ cmake pkg-config wayland-devel wayland-protocols-devel libxkbcommon-devel cairo-devel freetype2-devel harfbuzz-devel fontconfig-devel libX11-devel dbus-1-devel librsvg-devel)
+    local missing=()
+    for p in "${pkgs[@]}"; do
+        rpm -q "$p" >/dev/null 2>&1 || missing+=("$p")
+    done
+    if (( ${#missing[@]} > 0 )); then
+        info "Installing missing packages via zypper: ${missing[*]}"
+        as_root zypper --non-interactive install --no-recommends "${missing[@]}"
+    else
+        ok "All required zypper packages are already installed."
+    fi
+}
+
 case "$PKG_MGR" in
     apt) install_deps_apt ;;
     pacman) install_deps_pacman ;;
     dnf) install_deps_dnf ;;
+    zypper) install_deps_zypper ;;
 esac
 
 # 3. Prepare binaries (verify prebuilt or compile from source)
@@ -271,6 +272,7 @@ if [[ "$MODE" == "source" ]]; then
         case "$PKG_MGR" in
             pacman) as_root pacman -Sy --needed --noconfirm rust ;;
             dnf) as_root dnf install -y cargo rust ;;
+            zypper) as_root zypper --non-interactive install cargo rust ;;
         esac
     fi
     if ! rustc_ok; then
@@ -302,16 +304,16 @@ else
 fi
 
 for b in "$BIN_DAEMON" "$BIN_HW" "$BIN_UI"; do
-    if ldd "$b" 2>&1 | grep -q "not found"; then
+    if ldd "$b" 2>&1 | grep -q "not found" || ! "$b" --help >/dev/null 2>&1; then
         if [[ "$MODE" == "prebuilt" && $HAS_SOURCE -eq 1 ]]; then
-            warn "Missing shared library for prebuilt $(basename "$b"); retrying from source..."
+            warn "Prebuilt $(basename "$b") is incompatible with host runtime libraries; retrying from source..."
             retry_args=(--source)
             (( AUTO_YES )) && retry_args+=(--yes)
             (( ! WITH_AUTH )) && retry_args+=(--no-auth)
             exec "$0" "${retry_args[@]}"
         fi
-        err "Missing shared library detected for $(basename "$b"):"
-        ldd "$b" | grep "not found" >&2
+        err "Runtime verification failed for $(basename "$b"):"
+        ldd "$b" | grep "not found" >&2 || true
         exit 1
     fi
 done
@@ -330,12 +332,17 @@ if pgrep -x revo-ctrl-ui >/dev/null 2>&1 || pgrep -x revo-ctrl-daemo >/dev/null 
     sleep 0.5
 fi
 
+LAUNCHER_SRC="$ROOT_DIR/packaging/revo-ctrl"
+[[ -f "$LAUNCHER_SRC" ]] || LAUNCHER_SRC="$ROOT_DIR/bin/revo-ctrl"
 info "Installing RevoCtrl binaries to $INSTALL_LIBEXEC ..."
 as_root install -d -m 0755 "$INSTALL_LIBEXEC" /usr/local/bin "$DESKTOP_DIR" "$ICON_DIR"
 as_root install -o root -g root -m 0755 "$BIN_DAEMON" "$INSTALL_LIBEXEC/revo-ctrl-daemon"
 as_root install -o root -g root -m 0755 "$BIN_HW" "$INSTALL_LIBEXEC/revo-ctrl-hw"
 as_root install -o root -g root -m 0755 "$BIN_UI" "$INSTALL_LIBEXEC/revo-ctrl-ui"
-as_root install -o root -g root -m 0755 "$ROOT_DIR/packaging/revo-ctrl" "$INSTALL_LIBEXEC/revo-ctrl"
+as_root install -o root -g root -m 0755 "$LAUNCHER_SRC" "$INSTALL_LIBEXEC/revo-ctrl"
+if [[ -f "$ROOT_DIR/uninstall.sh" ]]; then
+    as_root install -o root -g root -m 0755 "$ROOT_DIR/uninstall.sh" "$INSTALL_LIBEXEC/uninstall.sh"
+fi
 as_root ln -sfn "$INSTALL_LIBEXEC/revo-ctrl" "$INSTALL_BIN"
 
 info "Installing desktop entry and icon..."
@@ -422,5 +429,5 @@ echo "  $APP_NAME installation complete!"
 echo "========================================"
 echo "  Run GUI    : revo-ctrl"
 echo "  Tray only  : revo-ctrl --daemon-only"
-echo "  Uninstall  : sudo $ROOT_DIR/uninstall.sh"
+echo "  Uninstall  : sudo $INSTALL_LIBEXEC/uninstall.sh"
 echo ""
