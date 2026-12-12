@@ -5,7 +5,7 @@
 A lightweight, native Linux laptop performance, cooling, RGB, and hardware monitoring control panel built in **Rust + C++20 (Wayland/X11 + Cairo)**.
 
 > **Upstream Attribution & Lineage (GPL-3.0-only)**  
-> RevoCtrl is derived from and substantially re-engineered based on **[RevoPanel](https://github.com/leychan/revo-panel)** by **[leychan](https://github.com/leychan)** (licensed under `GPL-3.0-only`).  
+> RevoCtrl is derived from and substantially re-engineered based on **[RevoPanel](https://github.com/leychan/revo-panel)** by **[leychan](https://github.com/leychan)** (licensed under `GPL-3.0-only`), and its **UI design references [OpenRevo](https://github.com/faintonce/open-revo)** by **[faintonce](https://github.com/faintonce)**.  
 > In accordance with `GPL-3.0-only` and open-source community conventions, this project retains the `GPL-3.0-only` license and explicitly notes its modifications: replacing the WebKitGTK/Tauri frontend with a native dual-process architecture (headless Rust D-Bus tray daemon + on-demand C++20 Wayland/X11 Cairo UI), and adding AMD PBO/Curve Optimizer & SMU tuning, NVIDIA RTX power/clock controls, built-in fan curve & EC calibration, a Tasks/Hardware Monitor view, presets, and multi-desktop support. See [License & Credits](#license--credits) for full upstream acknowledgments.
 
 ---
@@ -227,9 +227,11 @@ Four built-in monitoring tabs:
 
 ## Detailed Usage Guide & Safety Precautions
 
+> **Important**: **Every tuning change requires clicking "Apply" to take effect** (for example, clicking **Apply** in the Pending Diff Bar for CPU/GPU/SMU changes, or **Apply PBO** for PBO/CO changes). Moving sliders or editing values only updates the draft state and will not write to hardware until you click **Apply**.
+
 ### Recommended Daily Workflow
 1. **Launch & Navigate**: Open **RevoCtrl** from your app menu/dock or run `revo-ctrl`. Press **`Ctrl+M`** to switch views and **`F5`** to refresh live hardware telemetry.
-2. **Draft vs. Live Apply**: Tuning changes (CPU, GPU, SMU) are staged as drafts first so startup never silently overwrites your system state. Review changes in the **Pending Diff Bar** and click **Apply** (or **Discard** to revert).
+2. **Always Click "Apply" to Confirm Changes**: Tuning changes (CPU, GPU, SMU, PBO) are staged as drafts first so startup never silently overwrites your system state. After every adjustment, review your changes in the **Pending Diff Bar** and click **Apply** (or **Apply PBO**) to make them take effect—or click **Discard** to revert.
 3. **Save Everyday Profiles**: Create practical presets (for example: *Quiet / Office*, *Balanced*, *Gaming / External Cooler*) so you can switch cleanly without re-tuning sliders.
 4. **Close to Tray**: Closing the window exits `revo-ctrl-ui` while `revo-ctrl-daemon` continues running your fan curves, cooler curves, battery turbo policy, and system tray icon.
 
@@ -274,8 +276,8 @@ sudo sh packaging/polkit/install.sh --local
 
 - Licensed under **[GPL-3.0-only](LICENSE)** (provided **"AS IS"**, without warranty of any kind).
 - **Upstream Base Project**: Derived from **[RevoPanel](https://github.com/leychan/revo-panel)** by **[leychan](https://github.com/leychan)** (`GPL-3.0-only`).
-- **Hardware Protocol & Driver References**:
-  - **[OpenRevo](https://github.com/faintonce/open-revo)** by **faintonce**
+- **UI Design & Hardware Protocol / Driver References**:
+  - **[OpenRevo](https://github.com/faintonce/open-revo)** by **[faintonce](https://github.com/faintonce)** *(UI design & hardware protocol reference)*
   - **[iteglow](https://github.com/JeanElsner/iteglow)** by **JeanElsner**
   - **[TUXEDO Control Center](https://github.com/tuxedocomputers/tuxedo-control-center)** & **[tuxedo-drivers](https://gitlab.com/tuxedocomputers/development/packages/tuxedo-drivers)** by **TUXEDO Computers**
   - **[ryzen_smu](https://github.com/leogx9r/ryzen_smu)** by **Leonardo Gates (`leogx9r`)**

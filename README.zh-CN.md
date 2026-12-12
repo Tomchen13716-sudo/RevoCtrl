@@ -5,7 +5,7 @@
 一款面向 Linux 笔记本的轻量级原生性能、散热、RGB 灯效与硬件监控控制面板，采用 **Rust + C++20（Wayland/X11 + Cairo）** 双进程架构打造。
 
 > **上游来源与开源社区声明（GPL-3.0-only）**  
-> 本软件基于 **[leychan](https://github.com/leychan)** 开发的 **[RevoPanel](https://github.com/leychan/revo-panel)**（`GPL-3.0-only` 许可协议）进行深度改良与重构。  
+> 本软件基于 **[leychan](https://github.com/leychan)** 开发的 **[RevoPanel](https://github.com/leychan/revo-panel)**（`GPL-3.0-only` 许可协议）进行深度改良与重构，且**界面（UI）设计参考了 [faintonce](https://github.com/faintonce) 的 [OpenRevo](https://github.com/faintonce/open-revo)**。  
 > 遵循 `GPL-3.0-only` 条款与开源社区共识，本项目延续 `GPL-3.0-only` 许可证并明确说明主要改动：使用原生双进程架构（无头 Rust D-Bus 托盘守护进程 + 按需启停的 C++20 Wayland/X11 Cairo 界面）替代原有的 WebKitGTK/Tauri 前端，并新增 AMD PBO / Curve Optimizer 与 SMU 调优、NVIDIA RTX 功耗墙与锁频、内置风扇曲线与 EC 校准、任务/硬件监控视图、配置预设及多桌面环境适配。完整致谢见文末 [许可证与致谢](#许可证与致谢)。
 
 ---
@@ -227,9 +227,11 @@ CPU/GPU 调优、AMD PBO/SMU、风扇守护进程及进程优先级调整需要�
 
 ## 详细使用方法与安全注意事项
 
+> **重要提示**：**每次改动参数后，都必须点击 “Apply” 才会真正生效**（例如在底部待应用变更栏点击 **Apply** 使 CPU/GPU/SMU 修改生效，或在 PBO 卡片中点击 **Apply PBO**）。仅拖动滑块或修改数值只会停留在草稿状态，在点击 **Apply** 前不会写入硬件。
+
 ### 推荐日常使用流程
 1. **启动与切换视图**：从桌面应用菜单/Dock 启动 **RevoCtrl**，或在终端执行 `revo-ctrl`。按 **`Ctrl+M`** 在精简与完整视图间切换，按 **`F5`** 手动刷新硬件状态。
-2. **草稿预览与确认生效**：CPU/GPU/SMU 等系统级调优参数先保存在草稿区，启动软件时不会擅自覆盖当前硬件状态；确认底部的 **待应用变更栏（Pending Diff Bar）** 后点击 **Apply** 生效（或点击 **Discard** 放弃）。
+2. **每次改动均需点击 “Apply” 生效**：CPU/GPU/SMU/PBO 等调优参数修改后都会先暂存在草稿区，启动软件时不会擅自覆盖当前硬件状态；每次调整完成后，请确认底部的 **待应用变更栏（Pending Diff Bar）** 并点击 **Apply**（或 **Apply PBO**）使改动生效，点击 **Discard** 可撤销本次修改。
 3. **建立场景预设**：建议为日常办公、静音续航、高负载游戏/水冷分别保存预设，一键切换而无需每次拖动多个滑块。
 4. **最小化到托盘常驻**：调好风扇/水冷曲线后直接关闭窗口即可，`revo-ctrl-daemon` 会在后台极低内存下持续维持曲线与电池睿频策略。
 
@@ -274,8 +276,8 @@ sudo sh packaging/polkit/install.sh --local
 
 - 本项目采用 **[GPL-3.0-only](LICENSE)** 开源许可证发布（按 **"原样（AS IS）"** 提供，不附带任何明示或暗示的担保）。
 - **上游基础项目**：基于 **[leychan](https://github.com/leychan)** 的 **[RevoPanel](https://github.com/leychan/revo-panel)**（`GPL-3.0-only`）改良衍生。
-- **硬件协议与驱动参考致谢**：
-  - **[OpenRevo](https://github.com/faintonce/open-revo)**（作者：**faintonce**）
+- **UI 设计与硬件协议 / 驱动参考致谢**：
+  - **[OpenRevo](https://github.com/faintonce/open-revo)**（作者：**[faintonce](https://github.com/faintonce)**，UI 设计与硬件协议参考）
   - **[iteglow](https://github.com/JeanElsner/iteglow)**（作者：**JeanElsner**）
   - **[TUXEDO Control Center](https://github.com/tuxedocomputers/tuxedo-control-center)** 与 **[tuxedo-drivers](https://gitlab.com/tuxedocomputers/development/packages/tuxedo-drivers)**（作者：**TUXEDO Computers**）
   - **[ryzen_smu](https://github.com/leogx9r/ryzen_smu)**（作者：**Leonardo Gates / `leogx9r`**）
