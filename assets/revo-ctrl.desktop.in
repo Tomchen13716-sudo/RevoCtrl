@@ -1,0 +1,31 @@
+[Desktop Entry]
+Type=Application
+Name=RevoCtrl
+GenericName=Laptop Control Panel
+GenericName[zh_CN]=笔记本性能与散热控制面板
+Comment=Lightweight native Linux control panel for laptop tuning, fans, liquid cooler, and RGB lighting
+Comment[zh_CN]=低内存占用原生 Linux 笔记本性能、风扇、水冷与灯效控制面板
+Exec=@BIN_DIR@/revo-ctrl
+TryExec=@BIN_DIR@/revo-ctrl
+Icon=revo-ctrl
+Terminal=false
+Categories=System;Settings;HardwareSettings;
+Keywords=fan;cooler;cpu;gpu;rgb;lighting;tuning;temperature;revo;
+StartupNotify=false
+StartupWMClass=app.revo.ctrl
+Actions=FullMode;CompactMode;DaemonOnly;
+
+[Desktop Action FullMode]
+Name=Open Full Workspace
+Name[zh_CN]=打开完整视图
+Exec=@BIN_DIR@/revo-ctrl --full
+
+[Desktop Action CompactMode]
+Name=Open Compact Panel
+Name[zh_CN]=打开精简面板
+Exec=@BIN_DIR@/revo-ctrl --compact
+
+[Desktop Action DaemonOnly]
+Name=Start Background Tray Daemon
+Name[zh_CN]=仅启动后台托盘服务
+Exec=@BIN_DIR@/revo-ctrl --daemon-only

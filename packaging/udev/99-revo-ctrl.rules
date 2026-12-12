@@ -1,0 +1,5 @@
+# RevoCtrl: allow desktop administrators (sudo/admin group) to access
+# Uniwill/MECHREVO built-in fan control (/dev/tuxedo_io) and ITE RGB HID nodes.
+SUBSYSTEM=="tuxedo_io", KERNEL=="tuxedo_io", MODE="0660", GROUP="__ADMIN_GROUP__"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="600b", MODE="0660", GROUP="__ADMIN_GROUP__"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="7001", MODE="0660", GROUP="__ADMIN_GROUP__"

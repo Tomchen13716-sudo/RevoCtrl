@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD polkit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/polkit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>RevoCtrl</vendor>
+  <action id="app.revo.ctrl.hw">
+    <description>Run RevoCtrl hardware helper</description>
+    <description xml:lang="zh_CN">运行 RevoCtrl 硬件控制助手</description>
+    <message>Authentication is required to adjust laptop hardware controls</message>
+    <message xml:lang="zh_CN">需要管理员授权以调节笔记本硬件控制参数</message>
+    <icon_name>revo-ctrl</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/revo-ctrl/revo-ctrl-hw</annotate>
+  </action>
+  <action id="app.revo.ctrl.hw.tuning-apply">
+    <description>Apply RevoCtrl performance tuning</description>
+    <message>Authentication is required to apply CPU/GPU tuning settings</message>
+    <icon_name>revo-ctrl</icon_name>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin_keep</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/revo-ctrl/revo-ctrl-hw</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--tuning-apply</annotate>
+  </action>
+  <action id="app.revo.ctrl.hw.controls-session">
+    <description>Start RevoCtrl hardware control session</description>
+    <message>Authentication is required to start the hardware control session</message>
+    <icon_name>revo-ctrl</icon_name>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin_keep</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/revo-ctrl/revo-ctrl-hw</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--controls-session</annotate>
+  </action>
+  <action id="app.revo.ctrl.hw.lighting-session">
+    <description>Start RevoCtrl lighting session</description>
+    <message>Authentication is required for RGB lighting control</message>
+    <icon_name>revo-ctrl</icon_name>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin_keep</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/revo-ctrl/revo-ctrl-hw</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--lighting-session</annotate>
+  </action>
+  <action id="app.revo.ctrl.hw.turbo-session">
+    <description>Start RevoCtrl turbo policy session</description>
+    <message>Authentication is required for CPU boost policy control</message>
+    <icon_name>revo-ctrl</icon_name>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin_keep</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/revo-ctrl/revo-ctrl-hw</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--turbo-session</annotate>
+  </action>
+  <action id="app.revo.ctrl.hw.pbo-read">
+    <description>Read AMD PBO/Curve Optimizer values</description>
+    <message>Authentication is required to read AMD SMU/PBO values</message>
+    <icon_name>revo-ctrl</icon_name>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin_keep</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/revo-ctrl/revo-ctrl-hw</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--pbo-read</annotate>
+  </action>
+  <action id="app.revo.ctrl.hw.pbo-apply">
+    <description>Apply AMD PBO/Curve Optimizer values</description>
+    <message>Authentication is required to apply AMD SMU/PBO values</message>
+    <icon_name>revo-ctrl</icon_name>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin_keep</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/revo-ctrl/revo-ctrl-hw</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--pbo-apply</annotate>
+  </action>
+  <action id="app.revo.ctrl.hw.fan-daemon">
+    <description>Run RevoCtrl privileged fan daemon</description>
+    <message>Authentication is required for fan curve control</message>
+    <icon_name>revo-ctrl</icon_name>
+    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>auth_admin_keep</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/revo-ctrl/revo-ctrl-hw</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--fan-daemon</annotate>
+  </action>
+</policyconfig>

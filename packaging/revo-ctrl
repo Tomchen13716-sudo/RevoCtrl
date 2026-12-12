@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SELF_DIR="$(dirname "$SELF_PATH")"
+
+if [[ -x "$SELF_DIR/revo-ctrl-daemon" && -x "$SELF_DIR/revo-ctrl-ui" ]]; then
+    LIB_DIR="$SELF_DIR"
+elif [[ -x "/usr/local/libexec/revo-ctrl/revo-ctrl-daemon" && -x "/usr/local/libexec/revo-ctrl/revo-ctrl-ui" ]]; then
+    LIB_DIR="/usr/local/libexec/revo-ctrl"
+elif [[ -x "/usr/libexec/revo-ctrl/revo-ctrl-daemon" && -x "/usr/libexec/revo-ctrl/revo-ctrl-ui" ]]; then
+    LIB_DIR="/usr/libexec/revo-ctrl"
+elif [[ -x "$HOME/.local/opt/revo-ctrl/revo-ctrl-daemon" ]]; then
+    LIB_DIR="$HOME/.local/opt/revo-ctrl"
+elif [[ -x "$SELF_DIR/../target/release/revo-ctrl-daemon" ]]; then
+    LIB_DIR="$SELF_DIR/../target/release"
+    if [[ ! -e "$LIB_DIR/revo-ctrl-ui" && -x "$SELF_DIR/../ui/build/revo-ctrl-ui" ]]; then
+        ln -sf "../../ui/build/revo-ctrl-ui" "$LIB_DIR/revo-ctrl-ui"
+    fi
+else
+    echo "revo-ctrl binaries not found. Run ./setup.sh first." >&2
+    exit 1
+fi
+
+run_in_app_scope() {
+    if [[ -z "${REVO_CTRL_IN_SCOPE:-}" ]] && command -v systemd-run >/dev/null 2>&1 \
+       && [[ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/private" ]] \
+       && ! grep -q "app-app\.revo\.ctrl" /proc/self/cgroup 2>/dev/null; then
+        export REVO_CTRL_IN_SCOPE=1
+        exec systemd-run --user --quiet --scope --slice=app.slice \
+            --unit="app-app.revo.ctrl-$$.scope" \
+            --description="RevoCtrl" -- "$@"
+    fi
+    exec "$@"
+}
+
+case "${1:-}" in
+    --hw)
+        shift
+        exec "$LIB_DIR/revo-ctrl-hw" "$@"
+        ;;
+    --ui)
+        shift
+        run_in_app_scope "$LIB_DIR/revo-ctrl-ui" "$@"
+        ;;
+    --daemon|--daemon-only)
+        run_in_app_scope "$LIB_DIR/revo-ctrl-daemon" --daemon-only
+        ;;
+    --compact|--mode=compact)
+        run_in_app_scope "$LIB_DIR/revo-ctrl-daemon" --open=compact
+        ;;
+    --full|--mode=full)
+        run_in_app_scope "$LIB_DIR/revo-ctrl-daemon" --open=full
+        ;;
+    --monitor|--mode=monitor)
+        run_in_app_scope "$LIB_DIR/revo-ctrl-daemon" --open=monitor
+        ;;
+    --help|-h)
+        cat <<'EOF'
+RevoCtrl — Lightweight native laptop control panel
+
+Usage:
+  revo-ctrl                 Start background daemon (if not running) and open GUI
+  revo-ctrl --compact       Open in Compact macOS panel mode (~490px)
+  revo-ctrl --full          Open in Full single-page workspace mode
+  revo-ctrl --monitor       Open in Tasks / Hardware Monitor mode
+  revo-ctrl --daemon-only   Start only the headless StatusNotifierItem tray daemon (~3-5 MB RSS)
+  revo-ctrl --hw <args...>  Run headless diagnostic / control CLI (revo-ctrl-hw)
+EOF
+        exit 0
+        ;;
+    *)
+        run_in_app_scope "$LIB_DIR/revo-ctrl-daemon" "$@"
+        ;;
+esac

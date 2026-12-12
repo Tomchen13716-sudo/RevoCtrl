@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E2028"/>
+      <stop offset="100%" stop-color="#111216"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#32D4FF"/>
+      <stop offset="55%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#5E5CE6"/>
+    </linearGradient>
+    <linearGradient id="blade" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F5F5F7"/>
+      <stop offset="100%" stop-color="#AEAEB2"/>
+    </linearGradient>
+  </defs>
+  <!-- macOS style squircle -->
+  <rect x="8" y="8" width="112" height="112" rx="26" ry="26" fill="url(#bg)" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="2"/>
+  <!-- Outer telemetry ring -->
+  <circle cx="64" cy="64" r="38" fill="none" stroke="url(#accent)" stroke-width="5.5" stroke-linecap="round" stroke-dasharray="198 48" transform="rotate(-130 64 64)"/>
+  <!-- Precision fan / rotor blades -->
+  <g fill="url(#blade)" transform="translate(64 64)">
+    <path d="M 0,-4 C 9,-22 25,-22 26,-9 C 27,0 13,4 4,2 Z" opacity="0.92"/>
+    <path d="M 0,-4 C 9,-22 25,-22 26,-9 C 27,0 13,4 4,2 Z" transform="rotate(120)" opacity="0.92"/>
+    <path d="M 0,-4 C 9,-22 25,-22 26,-9 C 27,0 13,4 4,2 Z" transform="rotate(240)" opacity="0.92"/>
+    <circle cx="0" cy="0" r="7.5" fill="url(#accent)"/>
+    <circle cx="0" cy="0" r="3" fill="#FFFFFF"/>
+  </g>
+</svg>

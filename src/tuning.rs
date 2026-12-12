@@ -1,0 +1,1558 @@
+//! Performance tuning: CPU frequency/governor/EPP/boost, RAPL powercap, AMD SMU, NVIDIA GPU, and presets.
+
+use crate::linux;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    os::unix::io::AsRawFd,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const SYSFS: &str = "/sys";
+pub const PRESET_FILE: &str = "presets.v1.json";
+const LEGACY_PRESET_FILE: &str = "tuning-presets.v1.json";
+const CPU_FREQ_DIR: &str = "devices/system/cpu/cpufreq";
+const AMD_PSTATE_DIR: &str = "devices/system/cpu/amd_pstate";
+const POWERCAP_DIR: &str = "class/powercap";
+
+fn sys(path: &str) -> PathBuf {
+    Path::new(SYSFS).join(path)
+}
+
+fn words(value: Option<String>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn policy_status(dir: &Path) -> Option<Value> {
+    let id = linux::name(dir).to_owned();
+    let read = |node: &str| linux::text(dir.join(node));
+    let cpus = read("affected_cpus")?;
+    let number = |node: &str| read(node).and_then(|value| value.parse::<u64>().ok());
+    let governors = words(read("scaling_available_governors"));
+    let epps = words(read("energy_performance_available_preferences"));
+    let frequencies = read("scaling_available_frequencies")
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|value| value.parse::<u64>().ok())
+        .collect::<Vec<u64>>();
+    Some(json!({
+        "id": id,
+        "cpus": cpus.split_whitespace().collect::<Vec<_>>().join(" "),
+        "driver": read("scaling_driver"),
+        "cpuinfo_min_khz": number("cpuinfo_min_freq"),
+        "cpuinfo_max_khz": number("cpuinfo_max_freq"),
+        "governor": read("scaling_governor"),
+        "available_governors": if governors.is_empty() {
+            read("scaling_governor").map(|value| vec![value]).unwrap_or_default()
+        } else {
+            governors
+        },
+        "min_freq_khz": number("scaling_min_freq"),
+        "max_freq_khz": number("scaling_max_freq"),
+        "cur_freq_khz": number("scaling_cur_freq"),
+        "epp": read("energy_performance_preference"),
+        "available_epps": epps,
+        "boost": read("boost").map(|value| value.trim() == "1"),
+        "scaling_available_frequencies": frequencies,
+    }))
+}
+
+fn amd_pstate_mode() -> Option<String> {
+    linux::text(sys(AMD_PSTATE_DIR).join("status"))
+}
+
+fn amd_dynamic_epp() -> Option<String> {
+    linux::text(sys(AMD_PSTATE_DIR).join("dynamic_epp"))
+}
+
+fn powercap_status() -> Value {
+    let root = sys(POWERCAP_DIR);
+    let mut domains = Vec::new();
+    for dir in linux::entries(&root) {
+        if !dir.is_dir() || !linux::name(&dir).contains("rapl") {
+            continue;
+        }
+        let read = |node: &str| linux::text(dir.join(node));
+        let number = |node: &str| read(node).and_then(|value| value.parse::<u64>().ok());
+        let mut constraints = Vec::new();
+        for index in 0..4_u32 {
+            let limit = dir.join(format!("constraint_{index}_power_limit_uj"));
+            if !limit.is_file() {
+                continue;
+            }
+            constraints.push(json!({
+                "index": index,
+                "current_uj": number(&format!("constraint_{index}_power_limit_uj")),
+                "max_window_us": number(&format!("constraint_{index}_max_window_us")),
+                "default_limit_uj": number(&format!("constraint_{index}_default_power_limit_uj")),
+            }));
+        }
+        if constraints.is_empty() {
+            continue;
+        }
+        domains.push(json!({
+            "id": linux::name(&dir),
+            "label": read("name").unwrap_or_default(),
+            "enabled": read("enabled").map(|value| value.trim() == "1").unwrap_or(false),
+            "max_energy_range_uj": number("max_energy_range_uj"),
+            "constraints": constraints,
+        }));
+    }
+    json!({ "available": !domains.is_empty(), "domains": domains })
+}
+
+fn nvidia(args: &[&str]) -> Result<String, String> {
+    let bin = linux::find_bin("nvidia-smi", &["/usr/bin", "/usr/local/bin", "/bin"], true)
+        .ok_or_else(|| "nvidia-smi not found".to_owned())?;
+    run_tool(&bin.to_string_lossy(), args)
+}
+
+fn run_tool_timeout(program: &str, args: &[&str], limit: &str) -> Result<String, String> {
+    let output = linux::run_timeout_output(program, args, limit)?;
+    let out = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if err.is_empty() { out } else { err });
+    }
+    Ok(out)
+}
+
+fn run_tool(program: &str, args: &[&str]) -> Result<String, String> {
+    run_tool_timeout(program, args, "5s")
+}
+
+const GPU_FIELDS: &str = "index,name,persistence_mode,temperature.gpu,utilization.gpu,memory.total,memory.used,\
+     power.limit,power.min_limit,power.max_limit,power.default_limit,clocks.current.sm,clocks.max.sm,\
+     clocks.current.memory,clocks.max.mem";
+
+fn gpu_row(line: &str) -> Option<Value> {
+    let cells: Vec<&str> = line.split(',').map(str::trim).collect();
+    if cells.len() < 15 {
+        return None;
+    }
+    let number = |index: usize| -> Value {
+        cells[index]
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(Value::from)
+            .unwrap_or(Value::Null)
+    };
+    let text = |index: usize| -> Value {
+        if cells[index].is_empty() || cells[index].starts_with('[') {
+            Value::Null
+        } else {
+            json!(cells[index])
+        }
+    };
+    Some(json!({
+        "index": number(0),
+        "name": text(1),
+        "persistence": text(2),
+        "power_limit_w": number(7),
+        "power_min_w": number(8),
+        "power_max_w": number(9),
+        "power_default_w": number(10),
+        "sm_clock_mhz": number(11),
+        "sm_max_mhz": number(12),
+        "sm_min_mhz": null,
+        "mem_clock_mhz": number(13),
+        "mem_max_mhz": number(14),
+        "temperature_c": number(3),
+        "memory_total_mib": number(5),
+        "memory_used_mib": number(6),
+        "utilization": number(4),
+        "lock_gpu_min_mhz": null,
+        "lock_gpu_max_mhz": null,
+        "supported_mem_clocks": [],
+    }))
+}
+
+fn gpu_status() -> Value {
+    use std::sync::Mutex;
+    static LAST_GPU: Mutex<Option<Value>> = Mutex::new(None);
+    let rt = crate::telemetry::nvidia_runtime_status();
+    if matches!(
+        rt,
+        crate::telemetry::GpuRuntime::Suspended | crate::telemetry::GpuRuntime::NotDetected
+    ) {
+        if let Some(cached) = LAST_GPU.lock().unwrap().clone() {
+            return cached;
+        }
+    } else {
+        let query = format!("--query-gpu={}", GPU_FIELDS.replace([' ', '\n'], ""));
+        let rows = nvidia(&[&query, "--format=csv,noheader,nounits"]).unwrap_or_default();
+        let mut gpus: Vec<Value> = rows.lines().filter_map(gpu_row).collect();
+        // Mobile GPUs report no NVML limit; surface the live software cap instead.
+        if let Some(target) = gpu_power_target() {
+            if let Some(row) = gpus.first_mut() {
+                if row["power_limit_w"].is_null() {
+                    row["power_limit_w"] = Value::from(target);
+                    row["software_cap_w"] = Value::from(target);
+                }
+            }
+        }
+        if !gpus.is_empty() {
+            let val = json!({ "available": true, "gpus": gpus });
+            *LAST_GPU.lock().unwrap() = Some(val.clone());
+            return val;
+        }
+    }
+    let mut gpus = Vec::new();
+    for dir in linux::entries(Path::new("/proc/driver/nvidia/gpus")) {
+        if !dir.is_dir() {
+            continue;
+        }
+        let information = linux::text(dir.join("information")).unwrap_or_default();
+        let field = |wanted: &str| {
+            information.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                (key.trim() == wanted).then(|| value.trim().to_owned())
+            })
+        };
+        gpus.push(json!({
+            "index": field("Device Minor").and_then(|value| value.parse::<u64>().ok()).unwrap_or(0),
+            "name": field("Model").unwrap_or_default(),
+            "persistence": null,
+            "power_limit_w": null,
+            "power_min_w": null,
+            "power_max_w": null,
+            "power_default_w": null,
+            "sm_clock_mhz": null,
+            "sm_max_mhz": null,
+            "sm_min_mhz": null,
+            "mem_clock_mhz": null,
+            "mem_max_mhz": null,
+            "temperature_c": null,
+            "memory_total_mib": null,
+            "memory_used_mib": null,
+            "utilization": null,
+            "lock_gpu_min_mhz": null,
+            "lock_gpu_max_mhz": null,
+            "supported_mem_clocks": [],
+        }));
+    }
+    json!({ "available": !gpus.is_empty(), "gpus": gpus })
+}
+
+pub fn gpu_caps() -> Result<Value, String> {
+    gpu_caps_for(crate::telemetry::nvidia_runtime_status())
+}
+
+fn gpu_caps_for(rt: crate::telemetry::GpuRuntime) -> Result<Value, String> {
+    if matches!(
+        rt,
+        crate::telemetry::GpuRuntime::Suspended | crate::telemetry::GpuRuntime::NotDetected
+    ) {
+        return Ok(json!({ "supported_mem_clocks": [] }));
+    }
+    let output = nvidia(&["--query-supported-clocks=mem", "--format=csv,noheader"])?;
+    let mut clocks: Vec<u64> = Vec::new();
+    for line in output.lines() {
+        if let Some(value) = line
+            .trim()
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            if !clocks.contains(&value) {
+                clocks.push(value);
+            }
+        }
+    }
+    Ok(json!({ "supported_mem_clocks": clocks }))
+}
+
+fn smu_tool() -> Option<String> {
+    let mut dirs = vec![
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ];
+    dirs.extend(std::env::split_paths(&std::env::var("PATH").unwrap_or_default()));
+    for dir in dirs {
+        for tool in ["ryzenadj", "ryzenadj-ng"] {
+            let path = dir.join(tool);
+            if path.is_file() {
+                return Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+const SMU_DIR: &str = "/sys/kernel/ryzen_smu_drv";
+
+fn smu_node(name: &str) -> Option<PathBuf> {
+    let path = Path::new(SMU_DIR).join(name);
+    path.exists().then_some(path)
+}
+
+pub fn smu_tool_path() -> Option<String> {
+    linux::find_bin("smu_debug_tool", &["/usr/local/bin", "/usr/bin"], true)
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+fn read_node(name: &str) -> Option<String> {
+    smu_node(name).and_then(|path| linux::text(&path))
+}
+
+fn smu_status() -> Value {
+    let driver = Path::new(SMU_DIR).is_dir();
+    let pm_table = smu_node("pm_table").is_some();
+    let tool = smu_tool_path();
+    let adj = smu_tool();
+    json!({
+        "available": driver || adj.is_some(),
+        "driver": driver,
+        "version": read_node("version"),
+        "codename": read_node("codename"),
+        "mp1_if": read_node("mp1_if_version"),
+        "pm_table": pm_table,
+        "path": if driver { json!(SMU_DIR) } else { Value::Null },
+        "tool": tool,
+        "ryzenadj": adj,
+        "limits_readable": false,
+    })
+}
+
+pub fn smu_send(message: u32, args: &[u32]) -> Result<Value, String> {
+    if !Path::new(SMU_DIR).is_dir() {
+        return Err("ryzen_smu driver not loaded (run `sudo modprobe ryzen_smu`)".to_owned());
+    }
+    let args_path = Path::new(SMU_DIR).join("smu_args");
+    let cmd_path = Path::new(SMU_DIR).join("mp1_smu_cmd");
+    let mut words = [0u32; 6];
+    for (slot, value) in words.iter_mut().zip(args.iter()) {
+        *slot = *value;
+    }
+    let mut payload = [0u8; 24];
+    for (index, word) in words.iter().enumerate() {
+        payload[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(&args_path)
+        .map_err(|error| format!("{}: {error}", args_path.display()))?;
+    file.write_all(&payload)
+        .map_err(|error| format!("{}: {error}", args_path.display()))?;
+    file.flush().ok();
+    drop(file);
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(&cmd_path)
+        .map_err(|error| format!("{}: {error}", cmd_path.display()))?;
+    file.write_all(&message.to_le_bytes())
+        .map_err(|error| format!("{}: {error}", cmd_path.display()))?;
+    file.flush().ok();
+    drop(file);
+
+    let mut response = [0u8; 4];
+    let status = fs::read(&cmd_path)
+        .map(|bytes| {
+            let len = bytes.len().min(4);
+            response[..len].copy_from_slice(&bytes[..len]);
+            u32::from_le_bytes(response)
+        })
+        .ok();
+    let ok = match status {
+        Some(code) => message == 0 || code == 0x01,
+        None => false,
+    };
+    Ok(json!({
+        "message": format!("0x{message:02X}"),
+        "args": words,
+        "status": status.map(|code| format!("0x{code:02X}")),
+        "ok": ok,
+    }))
+}
+
+pub fn status() -> Value {
+    let policies: Vec<Value> = linux::entries(sys(CPU_FREQ_DIR))
+        .iter()
+        .filter(|dir| dir.is_dir() && linux::name(dir).starts_with("policy"))
+        .filter_map(|dir| policy_status(dir))
+        .collect();
+    json!({
+        "cpu": {
+            "available": !policies.is_empty(),
+            "driver": policies.first().and_then(|value| value["driver"].as_str().map(str::to_owned)),
+            "policies": policies,
+        },
+        "amdPstate": amd_pstate_mode(),
+        "amdDynamicEpp": amd_dynamic_epp(),
+        "power": powercap_status(),
+        "smu": smu_status(),
+        "gpu": gpu_status(),
+        "fan": crate::fan::status(),
+    })
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CpuPolicyRequest {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub governor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_freq_khz: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_freq_khz: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub epp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boost: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CpuRequest {
+    pub policies: Vec<CpuPolicyRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amd_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_epp: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PowerDomainRequest {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_mw: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constraint: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PowerRequest {
+    pub domains: Vec<PowerDomainRequest>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClockPair {
+    pub min: u64,
+    pub max: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GpuRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_limit_w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_gpu_clocks: Option<ClockPair>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_memory_clocks: Option<ClockPair>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_gpu_clocks: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_memory_clocks: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persistence: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SmuRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stapm_limit_mw: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast_limit_mw: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slow_limit_mw: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stapm_time: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slow_time: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tctl_temp: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Request {
+    pub cpu: CpuRequest,
+    pub power: PowerRequest,
+    pub gpu: GpuRequest,
+    pub smu: SmuRequest,
+}
+
+fn write_node(path: &Path, value: &str) -> Result<String, String> {
+    let mut file: File = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    file.write_all(value.as_bytes())
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    file.flush().ok();
+    Ok(linux::text(path).unwrap_or_default())
+}
+
+struct Report {
+    items: Vec<Value>,
+}
+
+impl Report {
+    fn record(&mut self, target: &str, result: Result<String, String>) {
+        match result {
+            Ok(back) => self.items.push(json!({ "target": target, "ok": true, "value": back })),
+            Err(error) => self.items.push(json!({ "target": target, "ok": false, "error": error })),
+        }
+    }
+}
+
+fn apply_cpu(request: &CpuRequest, report: &mut Report) {
+    for policy in &request.policies {
+        let dir = sys(&format!("{CPU_FREQ_DIR}/{}", policy.id));
+        if !dir.is_dir() {
+            report.record(
+                &format!("cpu/{}", policy.id),
+                Err(format!("{} does not exist", dir.display())),
+            );
+            continue;
+        }
+        let bound = |node: &str| {
+            linux::text(dir.join(node)).and_then(|value| value.parse::<u64>().ok())
+        };
+        let min_bound = bound("cpuinfo_min_freq").unwrap_or(100_000);
+        let max_bound = bound("cpuinfo_max_freq").unwrap_or(8_000_000);
+        let (current_min, current_max) = (
+            bound("scaling_min_freq").unwrap_or(min_bound),
+            bound("scaling_max_freq").unwrap_or(max_bound),
+        );
+        let min = policy.min_freq_khz.map(|value| value.clamp(min_bound, max_bound));
+        let max = policy.max_freq_khz.map(|value| value.clamp(min_bound, max_bound));
+        let writes: Vec<(&str, u64)> = match (min, max) {
+            (Some(min), Some(max)) => {
+                let (min, max) = if min > max { (max, min) } else { (min, max) };
+                let order: [(&str, u64); 2] = if min >= current_max {
+                    [("scaling_max_freq", max), ("scaling_min_freq", min)]
+                } else {
+                    [("scaling_min_freq", min), ("scaling_max_freq", max)]
+                };
+                order.to_vec()
+            }
+            (Some(min), None) => vec![("scaling_min_freq", min.min(current_max))],
+            (None, Some(max)) => vec![("scaling_max_freq", max.max(current_min))],
+            (None, None) => Vec::new(),
+        };
+        for (node, value) in writes {
+            report.record(
+                &format!("cpu/{}/{}", policy.id, node),
+                write_node(&dir.join(node), &value.to_string()),
+            );
+        }
+        let choice = |node: &str, available_node: &str, value: &str| {
+            let available = words(linux::text(dir.join(available_node)));
+            if available.is_empty() || available.iter().any(|item| item == value) {
+                write_node(&dir.join(node), value)
+            } else {
+                Err(format!("{value} not in {}", available.join("/")))
+            }
+        };
+        if let Some(governor) = policy.governor.as_deref().filter(|value| !value.is_empty()) {
+            report.record(
+                &format!("cpu/{}/scaling_governor", policy.id),
+                choice("scaling_governor", "scaling_available_governors", governor),
+            );
+        }
+        if let Some(epp) = policy.epp.as_deref().filter(|value| !value.is_empty()) {
+            report.record(
+                &format!("cpu/{}/energy_performance_preference", policy.id),
+                choice(
+                    "energy_performance_preference",
+                    "energy_performance_available_preferences",
+                    epp,
+                ),
+            );
+        }
+        if let Some(boost) = policy.boost {
+            report.record(
+                &format!("cpu/{}/boost", policy.id),
+                write_node(&dir.join("boost"), if boost { "1" } else { "0" }),
+            );
+        }
+    }
+    for (node, mode) in [
+        ("status", request.amd_status.as_deref()),
+        ("dynamic_epp", request.dynamic_epp.as_deref()),
+    ] {
+        if let Some(mode) = mode.filter(|value| !value.is_empty()) {
+            report.record(
+                &format!("amd_pstate/{node}"),
+                write_node(&sys(&format!("{AMD_PSTATE_DIR}/{node}")), mode),
+            );
+        }
+    }
+}
+
+fn apply_power(request: &PowerRequest, report: &mut Report) {
+    for domain in &request.domains {
+        let dir = sys(&format!("{POWERCAP_DIR}/{}", domain.id));
+        if !dir.is_dir() {
+            report.record(
+                &format!("power/{}", domain.id),
+                Err(format!("{} does not exist", dir.display())),
+            );
+            continue;
+        }
+        if let Some(enabled) = domain.enabled {
+            report.record(
+                &format!("power/{}/enabled", domain.id),
+                write_node(&dir.join("enabled"), if enabled { "1" } else { "0" }),
+            );
+        }
+        if let Some(limit) = domain.limit_mw {
+            let node = format!("constraint_{}_power_limit_uj", domain.constraint.unwrap_or(0));
+            let path = dir.join(&node);
+            let target = format!("power/{}/{}", domain.id, node);
+            if path.is_file() {
+                report.record(&target, write_node(&path, &(limit * 1_000).to_string()));
+            } else {
+                report.record(&target, Err("Platform exposes no powercap limit node".to_owned()));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Laptop GPU power cap.
+//
+// Mobile GPUs refuse `nvidia-smi -pl` ("not supported in current scope"), so a
+// detached root governor regulates the SM clock lock against the measured board
+// power draw until the GPU sits at the watt target picked in the UI slider.
+// ---------------------------------------------------------------------------
+
+/// Lowest safe SM clock for the governor's lock window.
+const GPU_CLOCK_FLOOR_MHZ: u64 = 210;
+/// Sampling period of the governor loop.
+const GPU_POWER_TICK: Duration = Duration::from_secs(1);
+/// Only re-apply the clock lock when the cap moves this much.
+const GPU_CLOCK_DEADBAND_MHZ: u64 = 20;
+
+fn runtime_state_dir() -> PathBuf {
+    // pkexec scrubs XDG_RUNTIME_DIR; the helper must land in the caller's runtime dir.
+    if std::env::var_os("PKEXEC_UID").is_none() {
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+        {
+            return dir.join("revo-ctrl");
+        }
+    }
+    let uid = std::env::var("PKEXEC_UID")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or_else(|| unsafe { libc::geteuid() });
+    let run_user = PathBuf::from(format!("/run/user/{uid}"));
+    if run_user.is_dir() {
+        run_user.join("revo-ctrl")
+    } else {
+        PathBuf::from(format!("/tmp/revo-ctrl-runtime-{uid}"))
+    }
+}
+
+/// Create the runtime state dir as the invoking user so the governor and the
+/// daemon can both reach the control files.
+pub fn ensure_runtime_dir() {
+    let dir = runtime_state_dir();
+    if !dir.is_dir() {
+        let _ = fs::create_dir_all(&dir);
+    }
+}
+
+fn gpu_power_target_path() -> PathBuf {
+    runtime_state_dir().join("gpu-power.target")
+}
+
+fn gpu_power_lock_path() -> PathBuf {
+    runtime_state_dir().join("gpu-power.lock")
+}
+
+/// Daemon control socket, resolved next to the runtime state dir.
+fn daemon_socket_path() -> PathBuf {
+    if std::env::var_os("PKEXEC_UID").is_none() {
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+        {
+            return dir.join("revo-ctrl.sock");
+        }
+    }
+    let uid = std::env::var("PKEXEC_UID")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or_else(|| unsafe { libc::geteuid() });
+    let run_user = PathBuf::from(format!("/run/user/{uid}"));
+    if run_user.is_dir() {
+        run_user.join("revo-ctrl.sock")
+    } else {
+        PathBuf::from("/tmp/revo-ctrl.sock")
+    }
+}
+
+/// Watt target of the running software cap, `None` when no governor is active.
+pub fn gpu_power_target() -> Option<f64> {
+    linux::text(gpu_power_target_path())
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|watts| watts.is_finite() && *watts > 0.0)
+}
+
+/// Ask the governor to hand the GPU back (it resets the clocks and exits).
+pub fn gpu_power_release() {
+    let _ = fs::remove_file(gpu_power_target_path());
+}
+
+/// Release and wait until the governor is gone, so a new clock lock sticks.
+fn gpu_power_target_clear() {
+    gpu_power_release();
+    wait_governor_exit(Duration::from_millis(1500));
+}
+
+fn wait_governor_exit(timeout: Duration) {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(gpu_power_lock_path())
+    else {
+        return;
+    };
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        let acquired = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        if acquired {
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn gpu_power_limits(index: &str) -> (f64, f64) {
+    let output = nvidia(&[
+        "-i",
+        index,
+        "--query-gpu=power.min_limit,power.max_limit",
+        "--format=csv,noheader,nounits",
+    ])
+    .unwrap_or_default();
+    let mut cells = output.split(',').map(str::trim);
+    let min = cells
+        .next()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(5.0);
+    let max = cells
+        .next()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > min)
+        .unwrap_or(175.0);
+    (min, max)
+}
+
+fn gpu_power_sample(index: &str) -> Option<(f64, u64)> {
+    let output = nvidia(&[
+        "-i",
+        index,
+        "--query-gpu=power.draw,clocks.max.sm",
+        "--format=csv,noheader,nounits",
+    ])
+    .ok()?;
+    let mut cells = output.split(',').map(str::trim);
+    let power = cells.next()?.parse::<f64>().ok()?;
+    let sm_max = cells.next()?.parse::<u64>().ok()?;
+    (power.is_finite() && sm_max > GPU_CLOCK_FLOOR_MHZ).then_some((power, sm_max))
+}
+
+/// Next SM clock ceiling for the measured draw, `None` when the target is the
+/// full ceiling (the governor then just resets the clocks).
+///
+/// The SM clock tracks roughly linear with power inside the cap window, so a
+/// square-root ratio converges in a handful of ticks without overshooting.
+fn next_clock_cap(
+    current: u64,
+    power_w: f64,
+    target_w: f64,
+    max_w: f64,
+    sm_max: u64,
+) -> Option<u64> {
+    let floor = (GPU_CLOCK_FLOOR_MHZ as f64).min(sm_max as f64);
+    let ceiling = sm_max as f64;
+    if target_w >= max_w - 0.5 {
+        return None;
+    }
+    let current = (current as f64).clamp(floor, ceiling);
+    let target = target_w.clamp(1.0, max_w);
+    let ratio = if power_w > 0.0 {
+        (target / power_w).sqrt()
+    } else {
+        1.1
+    };
+    let (low, high) = if ratio >= 1.0 { (1.0, 1.12) } else { (0.85, 1.0) };
+    let step = ratio.clamp(low, high);
+    let capped = (current * step).clamp(floor, ceiling);
+    Some((capped.round() as u64).clamp(GPU_CLOCK_FLOOR_MHZ, sm_max))
+}
+
+fn nvidia_ok(args: &[&str]) -> bool {
+    match nvidia(args) {
+        Ok(output) => {
+            let lowered = output.to_lowercase();
+            !lowered.contains("not supported")
+                && !lowered.contains("not permitted")
+                && !lowered.contains("insufficient permissions")
+        }
+        Err(_) => false,
+    }
+}
+
+/// Detached governor entry point (`revo-ctrl-hw --gpu-power-governor <index>`).
+pub fn run_power_governor(index: &str) -> Result<(), String> {
+    ensure_runtime_dir();
+    let lock_path = gpu_power_lock_path();
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| format!("{}: {error}", lock_path.display()))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        // Another governor already owns the cap.
+        return Ok(());
+    }
+    let (min_w, max_w) = gpu_power_limits(index);
+    let mut applied: Option<u64> = None;
+    let mut misses = 0u32;
+    let mut ticks = 0u32;
+    let mut orphaned = 0u32;
+    let mut rejected = 0u32;
+    while let Some(target) = gpu_power_target() {
+        ticks += 1;
+        // A crashed daemon must not leave the GPU clamped forever.
+        if ticks % 10 == 0 && ticks > 10 {
+            if std::os::unix::net::UnixStream::connect(daemon_socket_path()).is_err() {
+                orphaned += 1;
+                if orphaned >= 3 {
+                    break;
+                }
+            } else {
+                orphaned = 0;
+            }
+        }
+        let Some((power, sm_max)) = gpu_power_sample(index) else {
+            misses += 1;
+            if misses > 30 {
+                break;
+            }
+            thread::sleep(GPU_POWER_TICK);
+            continue;
+        };
+        misses = 0;
+        let target = target.clamp(min_w.max(1.0), max_w.max(min_w.max(1.0)));
+        let current = applied.unwrap_or(sm_max);
+        match next_clock_cap(current, power, target, max_w, sm_max) {
+            Some(cap) => {
+                let stale = applied.is_none_or(|last| last.abs_diff(cap) >= GPU_CLOCK_DEADBAND_MHZ);
+                if stale {
+                    let window = format!("{GPU_CLOCK_FLOOR_MHZ},{cap}");
+                    if nvidia_ok(&["-i", index, "-lgc", &window]) {
+                        applied = Some(cap);
+                        rejected = 0;
+                    } else {
+                        rejected += 1;
+                        if rejected > 5 {
+                            break;
+                        }
+                    }
+                }
+            }
+            None => {
+                if applied.take().is_some() {
+                    let _ = nvidia(&["-i", index, "-rgc"]);
+                }
+            }
+        }
+        thread::sleep(GPU_POWER_TICK);
+    }
+    if applied.is_some() {
+        let _ = nvidia(&["-i", index, "-rgc"]);
+    }
+    if gpu_power_target().is_some() {
+        // Exiting without a release (GPU gone, -lgc refused): drop a stale cap.
+        gpu_power_release();
+    }
+    Ok(())
+}
+
+fn start_power_governor(index: &str, watts: f64) -> Result<String, String> {
+    ensure_runtime_dir();
+    let target_path = gpu_power_target_path();
+    fs::write(&target_path, format!("{watts:.1}"))
+        .map_err(|error| format!("{}: {error}", target_path.display()))?;
+    let helper = std::env::current_exe().map_err(|error| format!("governor: {error}"))?;
+    let mut command = Command::new(helper);
+    command
+        .args(["--gpu-power-governor", index])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+        command
+            .spawn()
+            .map_err(|error| format!("governor: {error}"))?;
+    }
+    Ok(format!(
+        "Firmware refuses the NVML power limit; regulating the SM clock to hold {watts:.0} W"
+    ))
+}
+
+fn apply_power_limit(index: u32, watts: f64, clock_managed: bool, report: &mut Report) {
+    let index = index.to_string();
+    let label = "gpu/power-limit";
+    match nvidia(&["-i", &index, "-pl", &watts.to_string()]) {
+        Ok(output) => {
+            let lowered = output.to_lowercase();
+            if lowered.contains("not supported") || lowered.contains("not permitted") {
+                if clock_managed {
+                    report.record(
+                        label,
+                        Err("GPU clocks are locked; clear the clock lock to use the power cap"
+                            .to_owned()),
+                    );
+                } else {
+                    report.record(label, start_power_governor(&index, watts));
+                }
+            } else {
+                gpu_power_target_clear();
+                report.record(label, Ok(output));
+            }
+        }
+        Err(error) => report.record(label, Err(error)),
+    }
+}
+
+fn apply_gpu(request: &GpuRequest, report: &mut Report) {
+    let index = request.index.unwrap_or(0);
+    let clock_managed =
+        request.lock_gpu_clocks.is_some() || request.reset_gpu_clocks == Some(true);
+    if clock_managed {
+        // An explicit clock lock owns the SM clock: retire the software cap first.
+        gpu_power_target_clear();
+    }
+    if let Some(limit) = request.power_limit_w {
+        apply_power_limit(index, limit, clock_managed, report);
+    }
+    let index = index.to_string();
+    let mut call = |label: &str, arguments: &[&str]| {
+        let mut full = vec!["-i", index.as_str()];
+        full.extend_from_slice(arguments);
+        match nvidia(&full) {
+            Ok(output) => {
+                let lowered = output.to_lowercase();
+                if ["not supported", "not permitted", "insufficient permissions"]
+                    .iter()
+                    .any(|needle| lowered.contains(needle))
+                {
+                    let hint = if lowered.contains("power management limit is not supported") {
+                        "Laptop GPU power limit is firmware-managed; use GPU clock lock (-lgc) instead"
+                    } else {
+                        output.trim()
+                    };
+                    report.record(label, Err(hint.to_owned()));
+                } else {
+                    report.record(label, Ok(output));
+                }
+            }
+            Err(error) => report.record(label, Err(error)),
+        }
+    };
+    if let Some(enabled) = request.persistence {
+        call("gpu/persistence", &["-pm", if enabled { "1" } else { "0" }]);
+    }
+    if request.reset_gpu_clocks == Some(true) {
+        call("gpu/reset-gpu-clocks", &["-rgc"]);
+    }
+    if request.reset_memory_clocks == Some(true) {
+        call("gpu/reset-memory-clocks", &["-rmc"]);
+    }
+    if let Some(pair) = &request.lock_gpu_clocks {
+        call(
+            "gpu/lock-gpu-clocks",
+            &["-lgc", &format!("{},{}", pair.min, pair.max)],
+        );
+    }
+    if let Some(pair) = &request.lock_memory_clocks {
+        call(
+            "gpu/lock-memory-clocks",
+            &["-lmc", &format!("{},{}", pair.min, pair.max)],
+        );
+    }
+}
+
+const MP1_STAPM_LIMIT: u32 = 0x4F;
+const MP1_FAST_LIMIT: u32 = 0x3E;
+const MP1_SLOW_LIMIT: u32 = 0x5F;
+const MP1_SLOW_TIME: u32 = 0x60;
+const MP1_STAPM_TIME: u32 = 0x4E;
+const MP1_TCTL_TEMP: u32 = 0x3F;
+
+fn cpu_family_model() -> Option<(u32, u32)> {
+    let text = linux::text(Path::new("/proc/cpuinfo"))?;
+    let line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("cpu family"))?;
+    let family: u32 = line.rsplit(':').next()?.trim().parse().ok()?;
+    let model_line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with("model") && !line.starts_with("model name"))?;
+    let model: u32 = model_line.rsplit(':').next()?.trim().parse().ok()?;
+    Some((family, model))
+}
+
+fn is_zen5_mobile() -> bool {
+    matches!(cpu_family_model(), Some((0x1A, 68 | 96 | 112)))
+}
+
+fn apply_smu(request: &SmuRequest, report: &mut Report) {
+    let wanted: [(&str, Option<u64>); 6] = [
+        ("-a", request.stapm_limit_mw),
+        ("-b", request.fast_limit_mw),
+        ("-c", request.slow_limit_mw),
+        ("-d", request.slow_time),
+        ("-e", request.stapm_time),
+        ("-f", request.tctl_temp),
+    ];
+    if smu_tool().is_none() && Path::new(SMU_DIR).is_dir() && is_zen5_mobile() {
+        let direct: [(&str, u32, Option<u64>); 6] = [
+            ("smu/stapm", MP1_STAPM_LIMIT, request.stapm_limit_mw),
+            ("smu/fast", MP1_FAST_LIMIT, request.fast_limit_mw),
+            ("smu/slow", MP1_SLOW_LIMIT, request.slow_limit_mw),
+            ("smu/slow-time", MP1_SLOW_TIME, request.slow_time),
+            ("smu/stapm-time", MP1_STAPM_TIME, request.stapm_time),
+            ("smu/tctl", MP1_TCTL_TEMP, request.tctl_temp),
+        ];
+        for (label, message, value) in direct {
+            let Some(value) = value else { continue };
+            let outcome = smu_send(message, &[value as u32]).and_then(|result| {
+                if result["ok"] == json!(true) {
+                    Ok(format!("MP1 0x{message:02X} = {value}"))
+                } else {
+                    Err(format!(
+                        "MP1 0x{message:02X} rejected (status {})",
+                        result["status"]
+                    ))
+                }
+            });
+            report.record(label, outcome);
+        }
+        return;
+    }
+
+    let mut arguments: Vec<String> = Vec::new();
+    for (flag, value) in wanted {
+        if let Some(value) = value {
+            arguments.push(flag.to_owned());
+            arguments.push(value.to_string());
+        }
+    }
+    if arguments.is_empty() {
+        return;
+    }
+    let Some(program) = smu_tool() else {
+        report.record(
+            "smu/ryzenadj",
+            Err("Neither ryzenadj nor ryzen_smu driver available".to_owned()),
+        );
+        return;
+    };
+    let flags: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    report.record("smu/ryzenadj", run_tool(&program, &flags));
+}
+
+pub fn apply(request: &Request) -> Value {
+    let mut report = Report { items: Vec::new() };
+    apply_cpu(&request.cpu, &mut report);
+    apply_power(&request.power, &mut report);
+    apply_smu(&request.smu, &mut report);
+    apply_gpu(&request.gpu, &mut report);
+    let failed = report
+        .items
+        .iter()
+        .filter(|item| item["ok"] == json!(false))
+        .count();
+    json!({
+        "applied": report.items.len() - failed,
+        "failed": failed,
+        "results": report.items,
+    })
+}
+
+pub fn run_apply(argument: &str) -> io::Result<Value> {
+    let request: Request = serde_json::from_str(argument)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("Invalid config: {error}")))?;
+    Ok(apply(&request))
+}
+
+fn cli_bool(value: &str) -> Result<bool, String> {
+    match value {
+        "on" | "1" | "true" | "yes" | "开" => Ok(true),
+        "off" | "0" | "false" | "no" | "关" => Ok(false),
+        _ => Err(format!("Expected on/off, got {value}")),
+    }
+}
+
+fn cli_mhz(text: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    let digits = ["MHz", "mhz", "G", "g", "M", "m"]
+        .iter()
+        .find_map(|suffix| trimmed.strip_suffix(*suffix))
+        .unwrap_or(trimmed)
+        .trim();
+    let value: f64 = digits
+        .parse()
+        .map_err(|_| format!("Invalid frequency: {text}"))?;
+    let giga = text.trim().ends_with('G') || text.trim().ends_with('g');
+    Ok(((if giga { value * 1000.0 } else { value }) * 1000.0).round() as u64)
+}
+
+fn cli_watt(text: &str) -> Result<f64, String> {
+    text.trim()
+        .trim_end_matches(['W', 'w'])
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid wattage: {text}"))
+}
+
+fn cli_clock(text: &str) -> Result<Option<ClockPair>, String> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    match trimmed.split_once('-') {
+        Some((low, high)) => {
+            let low = cli_mhz(low)? / 1000;
+            let high = cli_mhz(high)? / 1000;
+            Ok(Some(ClockPair {
+                min: low,
+                max: high.max(low),
+            }))
+        }
+        None => {
+            let single = cli_mhz(trimmed)? / 1000;
+            Ok(Some(ClockPair {
+                min: single,
+                max: single,
+            }))
+        }
+    }
+}
+
+pub fn cli_tune(pairs: &[String]) -> Result<Value, String> {
+    if pairs.is_empty() {
+        return Err("Usage: --tune key=value".to_owned());
+    }
+    let snapshot = status();
+    let policy_ids: Vec<String> = snapshot["cpu"]["policies"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let bounds: Vec<(u64, u64)> = snapshot["cpu"]["policies"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|item| {
+                    let low = item["cpuinfo_min_khz"].as_u64().unwrap_or(100_000);
+                    let high = item["cpuinfo_max_khz"].as_u64().unwrap_or(8_000_000);
+                    (low, high)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let power_ids: Vec<String> = snapshot["power"]["domains"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut policies: Vec<CpuPolicyRequest> = policy_ids
+        .iter()
+        .map(|id| CpuPolicyRequest {
+            id: id.clone(),
+            ..CpuPolicyRequest::default()
+        })
+        .collect();
+    let mut domains: Vec<PowerDomainRequest> = Vec::new();
+    let mut request = Request::default();
+    let mut cpu_touched = false;
+    let mut gpu_reset = (false, false);
+    let mut platform: Option<String> = None;
+
+    for pair in pairs {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("Expected key=value, got {pair}"))?;
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(format!("{key} missing value"));
+        }
+        let policy_field = |policies: &mut Vec<CpuPolicyRequest>,
+                            touched: &mut bool,
+                            apply: &dyn Fn(&mut CpuPolicyRequest, &str) -> Result<(), String>|
+         -> Result<(), String> {
+            if policies.is_empty() {
+                return Err("No cpufreq policies found".to_owned());
+            }
+            *touched = true;
+            for policy in policies.iter_mut() {
+                apply(policy, value)?;
+            }
+            Ok(())
+        };
+        match key {
+            "cpu.governor" => policy_field(&mut policies, &mut cpu_touched, &|policy, value| {
+                policy.governor = Some(value.to_owned());
+                Ok(())
+            })?,
+            "cpu.epp" => policy_field(&mut policies, &mut cpu_touched, &|policy, value| {
+                policy.epp = Some(value.to_owned());
+                Ok(())
+            })?,
+            "cpu.boost" => {
+                let on = cli_bool(value)?;
+                policy_field(&mut policies, &mut cpu_touched, &|policy, _| {
+                    policy.boost = Some(on);
+                    Ok(())
+                })?;
+            }
+            "cpu.min" | "cpu.max" => {
+                let low = key == "cpu.min";
+                let bound_index = if low { 0 } else { 1 };
+                let freqs = if value.eq_ignore_ascii_case("auto") {
+                    bounds
+                        .iter()
+                        .map(|bounds| if low { bounds.0 } else { bounds.1 })
+                        .collect::<Vec<u64>>()
+                } else {
+                    vec![cli_mhz(value)?; policy_ids.len().max(1)]
+                };
+                if policies.is_empty() {
+                    return Err("No cpufreq policies found".to_owned());
+                }
+                cpu_touched = true;
+                for (index, policy) in policies.iter_mut().enumerate() {
+                    let freq = freqs
+                        .get(index)
+                        .copied()
+                        .or_else(|| freqs.first().copied())
+                        .unwrap_or_else(|| {
+                            bounds
+                                .first()
+                                .map(|bound| if bound_index == 0 { bound.0 } else { bound.1 })
+                                .unwrap_or(0)
+                        });
+                    if low {
+                        policy.min_freq_khz = Some(freq);
+                    } else {
+                        policy.max_freq_khz = Some(freq);
+                    }
+                }
+            }
+            "cpu.pstate" => request.cpu.amd_status = Some(value.to_owned()),
+            "cpu.dynamic-epp" | "cpu.dynamic_epp" => {
+                request.cpu.dynamic_epp = Some(value.to_owned())
+            }
+            "gpu.power" => {
+                if value.eq_ignore_ascii_case("auto") {
+                    let default = snapshot["gpu"]["gpus"]
+                        .as_array()
+                        .and_then(|list| list.first())
+                        .and_then(|gpu| gpu["power_default_w"].as_f64())
+                        .ok_or_else(|| "GPU default power limit unavailable".to_owned())?;
+                    request.gpu.power_limit_w = Some(default);
+                } else {
+                    request.gpu.power_limit_w = Some(cli_watt(value)?);
+                }
+            }
+            "gpu.clock" => match cli_clock(value)? {
+                Some(pair) => request.gpu.lock_gpu_clocks = Some(pair),
+                None => gpu_reset.0 = true,
+            },
+            "gpu.memclock" => match cli_clock(value)? {
+                Some(pair) => request.gpu.lock_memory_clocks = Some(pair),
+                None => gpu_reset.1 = true,
+            },
+            "gpu.persist" => request.gpu.persistence = Some(cli_bool(value)?),
+            "platform.profile" | "profile" => platform = Some(value.to_owned()),
+            "smu.stapm" => request.smu.stapm_limit_mw = Some((cli_watt(value)? * 1000.0) as u64),
+            "smu.fast" => request.smu.fast_limit_mw = Some((cli_watt(value)? * 1000.0) as u64),
+            "smu.slow" => request.smu.slow_limit_mw = Some((cli_watt(value)? * 1000.0) as u64),
+            "smu.stapm-time" | "smu.stapm_time" => {
+                request.smu.stapm_time = Some(value.parse().map_err(|_| format!("Not seconds: {value}"))?)
+            }
+            "smu.slow-time" | "smu.slow_time" => {
+                request.smu.slow_time = Some(value.parse().map_err(|_| format!("Not seconds: {value}"))?)
+            }
+            "smu.tctl" => {
+                request.smu.tctl_temp = Some(value.parse().map_err(|_| format!("Not Celsius: {value}"))?)
+            }
+            _ => {
+                let mut parts = key.split('.');
+                let (Some("power"), Some(domain), Some(constraint)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(format!("Unknown parameter: {key}"));
+                };
+                let domain = domain
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| power_ids.get(index))
+                    .ok_or_else(|| format!("No power domain #{domain}"))?
+                    .to_owned();
+                let constraint: u32 = constraint
+                    .parse()
+                    .map_err(|_| format!("Invalid constraint index: {constraint}"))?;
+                let entry = match domains.iter_mut().find(|item| item.id == domain) {
+                    Some(entry) => entry,
+                    None => {
+                        domains.push(PowerDomainRequest {
+                            id: domain,
+                            ..PowerDomainRequest::default()
+                        });
+                        domains.last_mut().expect("pushed")
+                    }
+                };
+                if value.eq_ignore_ascii_case("off") {
+                    entry.enabled = Some(false);
+                } else {
+                    entry.limit_mw = Some((cli_watt(value)? * 1000.0) as u64);
+                    entry.constraint = Some(constraint);
+                }
+            }
+        }
+    }
+
+    if cpu_touched {
+        request.cpu.policies = policies;
+    }
+    request.power.domains = domains;
+    request.gpu.reset_gpu_clocks = gpu_reset.0.then_some(true);
+    request.gpu.reset_memory_clocks = gpu_reset.1.then_some(true);
+
+    let mut report = apply(&request);
+    if let Some(value) = platform {
+        let path = Path::new("/sys/firmware/acpi/platform_profile");
+        let item = match write_node(path, &value) {
+            Ok(back) => json!({ "target": "platform/profile", "ok": true, "value": back }),
+            Err(error) => json!({ "target": "platform/profile", "ok": false, "error": error }),
+        };
+        let failed = item["ok"] == json!(false);
+        if let Some(items) = report["results"].as_array_mut() {
+            items.push(item);
+        }
+        let applied = report["applied"].as_u64().unwrap_or(0) + u64::from(!failed);
+        let failed_total = report["failed"].as_u64().unwrap_or(0) + u64::from(failed);
+        report["applied"] = json!(applied);
+        report["failed"] = json!(failed_total);
+    }
+    if report["failed"].as_u64().unwrap_or(0) > 0 {
+        let first = report["results"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["ok"] == json!(false)))
+            .and_then(|item| item["error"].as_str())
+            .unwrap_or("Some parameters failed");
+        return Err(first.to_owned());
+    }
+    Ok(report)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preset {
+    pub id: String,
+    pub name: String,
+    pub updated_at: u64,
+    pub config: Request,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Value>,
+}
+
+fn preset_path() -> PathBuf {
+    linux::config_dir().join(PRESET_FILE)
+}
+
+fn legacy_preset_path() -> PathBuf {
+    linux::legacy_config_dir().join(LEGACY_PRESET_FILE)
+}
+
+fn read_presets() -> Vec<Preset> {
+    let path = preset_path();
+    if path.exists() {
+        return fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Vec<Preset>>(&text).ok())
+            .unwrap_or_default();
+    }
+    // Seamless one-time import from legacy RevoPanel presets if revo-ctrl has none yet.
+    let legacy = legacy_preset_path();
+    if let Ok(text) = fs::read_to_string(&legacy) {
+        if let Ok(imported) = serde_json::from_str::<Vec<Preset>>(&text) {
+            let _ = write_presets(&imported);
+            return imported;
+        }
+    }
+    Vec::new()
+}
+
+fn write_presets(presets: &[Preset]) -> Result<(), String> {
+    let path = preset_path();
+    let dir = path.parent().ok_or_else(|| "Invalid preset directory".to_owned())?;
+    fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let temp = dir.join(format!("{PRESET_FILE}.tmp"));
+    let text = serde_json::to_string_pretty(presets).map_err(|error| error.to_string())?;
+    fs::write(&temp, text).map_err(|error| format!("{}: {error}", temp.display()))?;
+    fs::rename(&temp, &path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+fn listing(presets: &[Preset]) -> Value {
+    json!({ "path": preset_path().display().to_string(), "presets": presets })
+}
+
+pub fn presets() -> Value {
+    listing(&read_presets())
+}
+
+pub fn find_preset(id_or_name: &str) -> Option<Preset> {
+    let presets = read_presets();
+    presets
+        .iter()
+        .find(|p| p.id == id_or_name || p.name.eq_ignore_ascii_case(id_or_name))
+        .cloned()
+}
+
+pub fn save_preset(
+    id: Option<&str>,
+    name: &str,
+    config: Value,
+    extra: Option<Value>,
+) -> Result<Value, String> {
+    let request: Request =
+        serde_json::from_value(config).map_err(|error| format!("Invalid config: {error}"))?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Preset name cannot be empty".to_owned());
+    }
+    let mut presets = read_presets();
+    let stamp = now_ms();
+    let existing = presets.iter_mut().find(|preset| {
+        id.map(|value| preset.id == value)
+            .unwrap_or_else(|| preset.name.eq_ignore_ascii_case(name))
+    });
+    match existing {
+        Some(preset) => {
+            preset.name = name.to_owned();
+            preset.updated_at = stamp;
+            preset.config = request;
+            preset.extra = extra;
+        }
+        None => presets.push(Preset {
+            id: id
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("preset-{stamp}")),
+            name: name.to_owned(),
+            updated_at: stamp,
+            config: request,
+            extra,
+        }),
+    }
+    write_presets(&presets)?;
+    Ok(listing(&presets))
+}
+
+pub fn delete_preset(id: &str) -> Result<Value, String> {
+    let mut presets = read_presets();
+    presets.retain(|preset| preset.id != id);
+    write_presets(&presets)?;
+    Ok(listing(&presets))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gpu_caps_for, next_clock_cap, run_tool, run_tool_timeout, GPU_CLOCK_FLOOR_MHZ};
+    use crate::telemetry::GpuRuntime;
+
+    #[test]
+    fn gpu_caps_skips_nvidia_when_inactive() {
+        for rt in [GpuRuntime::Suspended, GpuRuntime::NotDetected] {
+            assert_eq!(
+                gpu_caps_for(rt).unwrap(),
+                serde_json::json!({ "supported_mem_clocks": [] })
+            );
+        }
+    }
+
+    #[test]
+    fn run_tool_handles_success_failure_and_timeout() {
+        assert_eq!(run_tool("echo", &["ok"]).as_deref(), Ok("ok"));
+        assert!(run_tool("false", &[]).is_err());
+        let err = run_tool_timeout("sleep", &["5"], "1s").unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn cap_tracks_power() {
+        // At the ceiling with the target below it, the cap must come down.
+        let cap = next_clock_cap(3090, 170.0, 80.0, 175.0, 3090).unwrap();
+        assert!(cap < 3090, "cap {cap} should drop below the ceiling");
+        assert!(cap >= GPU_CLOCK_FLOOR_MHZ);
+        // Below target: more clock.
+        let up = next_clock_cap(1500, 50.0, 80.0, 175.0, 3090).unwrap();
+        assert!(up > 1500, "cap {up} should rise");
+        assert!(up <= 3090);
+        // Full ceiling target releases the lock.
+        assert!(next_clock_cap(1500, 60.0, 175.0, 175.0, 3090).is_none());
+        // Never below the floor.
+        assert_eq!(
+            next_clock_cap(GPU_CLOCK_FLOOR_MHZ, 200.0, 1.0, 175.0, 3090),
+            Some(GPU_CLOCK_FLOOR_MHZ)
+        );
+    }
+}

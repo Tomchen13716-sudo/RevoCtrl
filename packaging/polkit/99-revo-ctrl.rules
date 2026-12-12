@@ -1,0 +1,33 @@
+/*
+ * RevoCtrl passwordless privilege rule for pkexec.
+ * Allows active local desktop users in the sudo/admin/wheel group to run the
+ * root-owned RevoCtrl hardware helper with whitelisted control/tuning modes
+ * without repeated authentication prompts.
+ *
+ * Install: sudo sh packaging/polkit/install.sh
+ * Remove:  sudo rm -f /etc/polkit-1/rules.d/99-revo-ctrl.rules /usr/share/polkit-1/actions/app.revo.ctrl.policy
+ */
+polkit.addRule(function (action, subject) {
+    var SYSTEM = /^\/usr\/(local\/)?libexec\/revo-ctrl\/revo-ctrl-hw$/;
+    var MODES = /^--(tuning-apply|controls-session|lighting-session|turbo-session|pbo-read|pbo-apply|fan-daemon)(\s|$)/;
+
+    if (action.id != "app.revo.ctrl.hw" &&
+        action.id.indexOf("app.revo.ctrl.hw.") !== 0 &&
+        action.id != "org.freedesktop.policykit.exec")
+        return polkit.Result.NOT_HANDLED;
+    if (!(subject.local && subject.active &&
+          (subject.isInGroup("sudo") || subject.isInGroup("admin") || subject.isInGroup("wheel"))))
+        return polkit.Result.NOT_HANDLED;
+
+    var path = action.lookup("program") || action.lookup("org.freedesktop.policykit.exec.path") || "";
+    var cmdline = action.lookup("command_line") || "";
+    var space = cmdline.indexOf(" ");
+    var args = (space >= 0
+        ? cmdline.slice(space + 1)
+        : (action.lookup("org.freedesktop.policykit.exec.argv1") || "")).replace(/^\s+/, "");
+
+    if (SYSTEM.test(path) && MODES.test(args))
+        return polkit.Result.YES;
+
+    return polkit.Result.NOT_HANDLED;
+});

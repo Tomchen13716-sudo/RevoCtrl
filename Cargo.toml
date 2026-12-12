@@ -1,0 +1,30 @@
+[package]
+name = "revo-ctrl"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[lib]
+name = "revo_ctrl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "revo-ctrl-hw"
+path = "src/bin/revo-ctrl-hw.rs"
+
+[[bin]]
+name = "revo-ctrl-daemon"
+path = "src/bin/revo-ctrl-daemon.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dbus = "0.9"
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

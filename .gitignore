@@ -1,0 +1,8 @@
+/target/
+/ui/build/
+/dist/
+*.tar.gz
+*.deb
+*.zip
+.agent-teams/
+.DS_Store
