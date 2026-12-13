@@ -543,6 +543,7 @@ struct Daemon {
     pbo_auto_attempted: AtomicBool,
     system_lane: mpsc::Sender<Box<dyn FnOnce() + Send>>,
     tuning_lane: mpsc::Sender<Box<dyn FnOnce() + Send>>,
+    fan_lane: mpsc::Sender<Box<dyn FnOnce() + Send>>,
 }
 
 impl Daemon {
@@ -561,6 +562,7 @@ impl Daemon {
             pbo_auto_attempted: AtomicBool::new(false),
             system_lane: spawn_lane(),
             tuning_lane: spawn_lane(),
+            fan_lane: spawn_lane(),
         })
     }
 
@@ -1745,6 +1747,14 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
                         let d = Arc::clone(&daemon);
                         let reply_tx = tx.clone();
                         let _ = daemon.tuning_lane.send(Box::new(move || {
+                            send_rpc_reply(&reply_tx, &id, d.handle_rpc(req, None));
+                        }));
+                    }
+                    // Fan commands serialize on their own lane so rapid curve -> manual/auto transitions preserve exact arrival order.
+                    "fan_cmd" => {
+                        let d = Arc::clone(&daemon);
+                        let reply_tx = tx.clone();
+                        let _ = daemon.fan_lane.send(Box::new(move || {
                             send_rpc_reply(&reply_tx, &id, d.handle_rpc(req, None));
                         }));
                     }

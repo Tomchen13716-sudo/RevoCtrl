@@ -361,13 +361,17 @@ bool FanCurveWidget::on_mouse_down(double abs_x, double abs_y, int button, uint3
 }
 
 bool FanCurveWidget::on_mouse_move(double abs_x, double abs_y) {
-    if (disabled_ || dragging_ < 0) return false;
+    if (disabled_ || dragging_ < 0 || dragging_ >= static_cast<int>(points_.size())) return false;
     double x = abs_x - bounds_.x;
     double y = abs_y - bounds_.y;
     int w = static_cast<int>(std::round(bounds_.w));
     int h = static_cast<int>(std::round(bounds_.h));
+    int prev_c = points_[dragging_].c;
+    int prev_d = points_[dragging_].duty;
     move_point(dragging_, temp_at(x, w), duty_at(y, h));
-    if (on_change_) on_change_(points_, selected_);
+    if ((points_[dragging_].c != prev_c || points_[dragging_].duty != prev_d) && on_change_) {
+        on_change_(points_, selected_);
+    }
     return true;
 }
 

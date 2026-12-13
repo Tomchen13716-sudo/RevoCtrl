@@ -113,6 +113,14 @@ impl Fans {
         Ok(())
     }
 
+    /// Read only the two fan duties (2 WMI ioctls instead of 8 in `read()`).
+    pub fn read_duties(&self) -> (u8, u8) {
+        (
+            percent_from_raw(self.get(R_UW_FANSPEED).unwrap_or(-1)),
+            percent_from_raw(self.get(R_UW_FANSPEED2).unwrap_or(-1)),
+        )
+    }
+
     pub fn read(&self) -> Readout {
         let mut out = Readout::default();
         out.fan1 = self.get(R_UW_FANSPEED).unwrap_or(-1);

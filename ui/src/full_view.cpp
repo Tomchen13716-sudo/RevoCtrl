@@ -608,6 +608,17 @@ void FullView::build() {
 
         // Built-in Laptop Fans
         auto* fan_card = sec_cooling_->add<Card>(pal, i18n_->t("Built-in Fans"));
+        auto* btn_fan_apply = fan_card->header_right()->add<Button>(pal, i18n_->t("Apply"), ButtonVariant::Primary);
+        btn_fan_apply->set_on_click([this]() {
+            std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
+            if (state_->fan_mode == "auto" && act_.fan_auto) {
+                act_.fan_auto();
+            } else if (state_->fan_mode == "curve" && act_.fan_curve) {
+                act_.fan_curve(ch, state_->fan_source, state_->fan_points, true);
+            } else if (state_->fan_mode == "manual" && act_.fan_manual) {
+                act_.fan_manual(ch, state_->fan_manual_duty, true);
+            }
+        });
         pill_fan_ = fan_card->header_right()->add<Pill>(pal, "Auto", PillKind::Muted);
 
         seg_fan_mode_ = fan_card->body()->add<SegmentedBar>(pal, std::vector<std::pair<std::string, std::string>>{
@@ -620,8 +631,8 @@ void FullView::build() {
             state_->fan_mode = sid;
             std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
             if (sid == "auto" && act_.fan_auto) act_.fan_auto();
-            else if (sid == "curve" && act_.fan_curve) act_.fan_curve(ch, state_->fan_source, state_->fan_points);
-            else if (sid == "manual" && act_.fan_manual) act_.fan_manual(ch, state_->fan_manual_duty);
+            else if (sid == "curve" && act_.fan_curve) act_.fan_curve(ch, state_->fan_source, state_->fan_points, true);
+            else if (sid == "manual" && act_.fan_manual) act_.fan_manual(ch, state_->fan_manual_duty, true);
             refresh();
             if (act_.notify_draft_changed) act_.notify_draft_changed();
         });
@@ -641,11 +652,12 @@ void FullView::build() {
             state_->fan_source = sid;
             if (state_->fan_mode == "curve" && act_.fan_curve) {
                 std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
-                act_.fan_curve(ch, state_->fan_source, state_->fan_points);
+                act_.fan_curve(ch, state_->fan_source, state_->fan_points, true);
             }
         });
 
         fan_curve_ = fan_card->body()->add<FanCurveWidget>(pal, [this](const std::vector<CurvePt>& pts, int sel) {
+            bool changed = (pts != state_->fan_points);
             state_->fan_points = pts;
             if (sel >= 0 && sel < static_cast<int>(pts.size())) {
                 syncing_ = true;
@@ -653,9 +665,9 @@ void FullView::build() {
                 spin_fan_d_->set_value(pts[sel].duty, false);
                 syncing_ = false;
             }
-            if (state_->fan_mode == "curve" && act_.fan_curve) {
+            if (changed && state_->fan_mode == "curve" && act_.fan_curve) {
                 std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
-                act_.fan_curve(ch, state_->fan_source, state_->fan_points);
+                act_.fan_curve(ch, state_->fan_source, state_->fan_points, false);
             }
         }, 180);
 
@@ -670,13 +682,15 @@ void FullView::build() {
             if (idx >= 0 && idx < static_cast<int>(state_->fan_points.size())) {
                 int lo = idx > 0 ? state_->fan_points[idx - 1].c + 1 : 20;
                 int hi = idx + 1 < static_cast<int>(state_->fan_points.size()) ? state_->fan_points[idx + 1].c - 1 : 105;
-                state_->fan_points[idx].c = std::clamp(v, lo, hi);
+                int clamped = std::clamp(v, lo, hi);
+                if (clamped == state_->fan_points[idx].c) return;
+                state_->fan_points[idx].c = clamped;
                 fan_curve_->set_data(state_->fan_points,
                                      (state_->fan_source == "gpu") ? state_->gpu_hwmon_temp() : state_->cpu_temp(),
                                      false);
                 if (state_->fan_mode == "curve" && act_.fan_curve) {
                     std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
-                    act_.fan_curve(ch, state_->fan_source, state_->fan_points);
+                    act_.fan_curve(ch, state_->fan_source, state_->fan_points, false);
                 }
             }
         });
@@ -689,13 +703,14 @@ void FullView::build() {
             if (syncing_) return;
             int idx = fan_curve_->selected();
             if (idx >= 0 && idx < static_cast<int>(state_->fan_points.size())) {
+                if (v == state_->fan_points[idx].duty) return;
                 state_->fan_points[idx].duty = v;
                 fan_curve_->set_data(state_->fan_points,
                                      (state_->fan_source == "gpu") ? state_->gpu_hwmon_temp() : state_->cpu_temp(),
                                      false);
                 if (state_->fan_mode == "curve" && act_.fan_curve) {
                     std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
-                    act_.fan_curve(ch, state_->fan_source, state_->fan_points);
+                    act_.fan_curve(ch, state_->fan_source, state_->fan_points, false);
                 }
             }
         });
@@ -709,7 +724,7 @@ void FullView::build() {
                                      false);
                 if (state_->fan_mode == "curve" && act_.fan_curve) {
                     std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
-                    act_.fan_curve(ch, state_->fan_source, state_->fan_points);
+                    act_.fan_curve(ch, state_->fan_source, state_->fan_points, true);
                 }
                 refresh();
             });
@@ -729,7 +744,7 @@ void FullView::build() {
             state_->fan_mode = "manual";
             if (act_.fan_manual) {
                 std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
-                act_.fan_manual(ch, d);
+                act_.fan_manual(ch, d, false);
             }
         });
 
@@ -873,8 +888,9 @@ void FullView::build() {
         auto* cl_adv_box = cl_adv_owned.get();
 
         cooler_curve_ = cl_adv_box->add<FanCurveWidget>(pal, [this](const std::vector<CurvePt>& pts, int) {
+            bool changed = (pts != state_->cooler_points);
             state_->cooler_points = pts;
-            if (state_->cooler_curve_enabled && act_.cooler_curve) {
+            if (changed && state_->cooler_curve_enabled && act_.cooler_curve) {
                 act_.cooler_curve(true, state_->cooler_curve_source, state_->cooler_points);
             }
         }, 145);
@@ -2016,11 +2032,17 @@ void FullView::refresh() {
     seg_fan_mode_->set_active(fmode, false);
     seg_fan_src_->set_active(state_->fan_source, false);
     const auto& fan_active = state_->fan["active"];
+    std::string active_kind = fan_active.is_obj() ? fan_active["kind"].as_str() : "auto";
     int live_duty = fan_active.is_obj() ? static_cast<int>(fan_active["duty"].as_int(50))
         : (!state_->fan["channels"].as_arr().empty() ? static_cast<int>(state_->fan["channels"].as_arr()[0]["duty"].as_int(50)) : 50);
-    int fduty = (fmode == "manual") ? state_->fan_manual_duty : live_duty;
-    std::snprintf(buf, sizeof(buf), "%s · %d%%", fmode.c_str(), fduty);
-    pill_fan_->set_pill(buf, fmode == "auto" ? PillKind::Muted : PillKind::Good);
+    if (fmode != active_kind && state_->fan["available"].as_bool()) {
+        std::snprintf(buf, sizeof(buf), "%s · %s", fmode.c_str(), i18n_->t("Applying..."));
+        pill_fan_->set_pill(buf, PillKind::Warn);
+    } else {
+        int fduty = (fmode == "manual") ? state_->fan_manual_duty : live_duty;
+        std::snprintf(buf, sizeof(buf), "%s · %d%%", fmode.c_str(), fduty);
+        pill_fan_->set_pill(buf, fmode == "auto" ? PillKind::Muted : PillKind::Good);
+    }
 
     std::vector<std::pair<std::string, std::string>> fan_chans;
     std::string fcsig;

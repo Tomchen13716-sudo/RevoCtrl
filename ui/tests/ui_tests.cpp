@@ -282,6 +282,10 @@ void test_fan_curve_widget() {
     double over_y = fc.y_of(70, 180);
     CHECK(fc.on_mouse_move(over_x, over_y));
     CHECK(fc.points()[1].c < 60);
+    // Repeated mouse moves within the same clamped (c, duty) cell must not re-fire on_change
+    int after_drag_cb = cb_count;
+    CHECK(fc.on_mouse_move(over_x + 0.1, over_y));
+    CHECK(cb_count == after_drag_cb);
     CHECK(fc.on_mouse_up(over_x, over_y, rc::MouseLeft));
 
     // Right-click deletes point down to 2, then stops deleting

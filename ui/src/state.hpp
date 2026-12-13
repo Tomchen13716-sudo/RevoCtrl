@@ -19,6 +19,7 @@ struct Sample {
 struct CurvePt {
     int c = 40;
     int duty = 40;
+    bool operator==(const CurvePt& o) const { return c == o.c && duty == o.duty; }
 };
 
 struct PolicyState {

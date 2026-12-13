@@ -30,8 +30,8 @@ struct AppActions {
     std::function<void(const std::string& id)> delete_preset;
 
     std::function<void()> fan_auto;
-    std::function<void(const std::string& channel, int duty)> fan_manual;
-    std::function<void(const std::string& channel, const std::string& source, const std::vector<CurvePt>& pts)> fan_curve;
+    std::function<void(const std::string& channel, int duty, bool immediate)> fan_manual;
+    std::function<void(const std::string& channel, const std::string& source, const std::vector<CurvePt>& pts, bool immediate)> fan_curve;
     std::function<void()> fan_ec_dump;
     std::function<void(const std::string& cfg, const std::string& mode, const std::vector<CurvePt>& pts, const std::string& src, int duty)> fan_ec_apply;
     std::function<void()> fan_ec_restore;

@@ -274,9 +274,9 @@ void CompactView::build() {
             if (sid == "auto") {
                 if (act_.fan_auto) act_.fan_auto();
             } else if (sid == "curve") {
-                if (act_.fan_curve) act_.fan_curve(ch, state_->fan_source, state_->fan_points);
+                if (act_.fan_curve) act_.fan_curve(ch, state_->fan_source, state_->fan_points, true);
             } else {
-                if (act_.fan_manual) act_.fan_manual(ch, state_->fan_manual_duty);
+                if (act_.fan_manual) act_.fan_manual(ch, state_->fan_manual_duty, true);
             }
             if (act_.notify_draft_changed) act_.notify_draft_changed();
         });
@@ -293,7 +293,7 @@ void CompactView::build() {
             state_->fan_manual_duty = d;
             state_->fan_mode = "manual";
             std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
-            if (act_.fan_manual) act_.fan_manual(ch, d);
+            if (act_.fan_manual) act_.fan_manual(ch, d, false);
         });
 
         card->body()->add<Separator>(pal);

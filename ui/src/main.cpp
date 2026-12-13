@@ -646,6 +646,42 @@ static void send_subscribe(AppContext* ctx) {
     });
 }
 
+static void cancel_fan_debounce(AppContext* ctx) {
+    auto it = ctx->debounce_timers.find("fan_ctrl");
+    if (it != ctx->debounce_timers.end() && it->second && ctx->backend) {
+        ctx->backend->cancel_timer(it->second);
+        it->second = 0;
+    }
+}
+
+static void on_fan_cmd_reply(AppContext* ctx, bool ok, const Json&, const std::string& err) {
+    if (!ctx->closing && !ok) show_toast(ctx, err, true);
+}
+
+static void send_debounced_fan(AppContext* ctx, Json req, int delay_ms) {
+    ctx->fan_user_ts_ms = monotonic_ms();
+    cancel_fan_debounce(ctx);
+    ctx->debounce_payloads["fan_ctrl"] = std::move(req);
+    if (delay_ms <= 0) {
+        if (!ctx->closing) {
+            ctx->ipc.call("fan_cmd", Json(JsonObject{{"request", ctx->debounce_payloads["fan_ctrl"]}}),
+                [ctx](bool ok, const Json& res, const std::string& err) {
+                    on_fan_cmd_reply(ctx, ok, res, err);
+                });
+        }
+        return;
+    }
+    if (!ctx->backend) return;
+    ctx->debounce_timers["fan_ctrl"] = ctx->backend->add_timer(delay_ms, false, [ctx]() {
+        ctx->debounce_timers["fan_ctrl"] = 0;
+        if (ctx->closing) return;
+        ctx->ipc.call("fan_cmd", Json(JsonObject{{"request", ctx->debounce_payloads["fan_ctrl"]}}),
+            [ctx](bool ok, const Json& res, const std::string& err) {
+                on_fan_cmd_reply(ctx, ok, res, err);
+            });
+    });
+}
+
 static void send_debounced_cooler(AppContext* ctx, const std::string& key, Json req, int delay_ms = 80) {
     ctx->cooler_user_ts_ms = monotonic_ms();
     ctx->debounce_payloads[key] = std::move(req);
@@ -996,54 +1032,35 @@ static void setup_actions(AppContext* ctx) {
     };
 
     a.fan_auto = [ctx]() {
+        cancel_fan_debounce(ctx);
         ctx->fan_user_ts_ms = monotonic_ms();
         ctx->ipc.call("fan_cmd", Json(JsonObject{
             {"request", Json(JsonObject{{"action", "fan_restore"}})}
-        }), [ctx](bool ok, const Json&, const std::string& err) {
-            if (!ctx->closing && !ok) show_toast(ctx, err, true);
+        }), [ctx](bool ok, const Json& res, const std::string& err) {
+            on_fan_cmd_reply(ctx, ok, res, err);
         });
     };
 
-    a.fan_manual = [ctx](const std::string& channel, int duty) {
-        ctx->fan_user_ts_ms = monotonic_ms();
-        std::string key = "fan_manual";
-        ctx->debounce_payloads[key] = Json(JsonObject{
+    a.fan_manual = [ctx](const std::string& channel, int duty, bool immediate) {
+        send_debounced_fan(ctx, Json(JsonObject{
             {"action", "fan_manual"},
             {"channel", channel},
             {"duty", std::clamp(duty, 0, 100)}
-        });
-        if (ctx->debounce_timers[key] && ctx->backend) {
-            ctx->backend->cancel_timer(ctx->debounce_timers[key]);
-            ctx->debounce_timers[key] = 0;
-        }
-        if (!ctx->backend) return;
-        ctx->debounce_timers[key] = ctx->backend->add_timer(90, false, [ctx, key]() {
-            ctx->debounce_timers[key] = 0;
-            if (ctx->closing) return;
-            ctx->ipc.call("fan_cmd", Json(JsonObject{{"request", ctx->debounce_payloads[key]}}),
-                [ctx](bool ok, const Json&, const std::string& err) {
-                    if (!ctx->closing && !ok) show_toast(ctx, err, true);
-                });
-        });
+        }), immediate ? 0 : 40);
     };
 
-    a.fan_curve = [ctx](const std::string& channel, const std::string& source, const std::vector<CurvePt>& pts) {
-        ctx->fan_user_ts_ms = monotonic_ms();
+    a.fan_curve = [ctx](const std::string& channel, const std::string& source, const std::vector<CurvePt>& pts, bool immediate) {
         Json jpts = Json::array();
         for (const auto& pt : pts) {
             jpts.mut_arr().push_back(Json(JsonObject{{"c", pt.c}, {"duty", pt.duty}}));
         }
-        ctx->ipc.call("fan_cmd", Json(JsonObject{
-            {"request", Json(JsonObject{
-                {"action", "fan_curve"},
-                {"channel", channel},
-                {"source", source},
-                {"enabled", true},
-                {"points", std::move(jpts)}
-            })}
-        }), [ctx](bool ok, const Json&, const std::string& err) {
-            if (!ctx->closing && !ok) show_toast(ctx, err, true);
-        });
+        send_debounced_fan(ctx, Json(JsonObject{
+            {"action", "fan_curve"},
+            {"channel", channel},
+            {"source", source},
+            {"enabled", true},
+            {"points", std::move(jpts)}
+        }), immediate ? 0 : 60);
     };
 
     a.fan_ec_dump = [ctx]() {
@@ -1056,6 +1073,7 @@ static void setup_actions(AppContext* ctx) {
 
     a.fan_ec_apply = [ctx](const std::string& cfg, const std::string& mode,
                             const std::vector<CurvePt>& pts, const std::string& src, int duty) {
+        cancel_fan_debounce(ctx);
         Json prof;
         std::string perr;
         if (!parse_ec_profile(cfg, prof, perr)) {
@@ -1080,6 +1098,7 @@ static void setup_actions(AppContext* ctx) {
     };
 
     a.fan_ec_restore = [ctx]() {
+        cancel_fan_debounce(ctx);
         ctx->ipc.call("fan_cmd", Json(JsonObject{
             {"request", Json(JsonObject{{"action", "fan_ec_restore"}})}
         }), [ctx](bool ok, const Json&, const std::string& err) {

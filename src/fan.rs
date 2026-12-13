@@ -30,6 +30,13 @@ const TICK: Duration = Duration::from_millis(1_000);
 /// missed the deadline still fires on the next one, keeping the worst-case
 /// physical interval at `KEEPALIVE + TICK` = 1.5s.
 const KEEPALIVE: Duration = Duration::from_millis(500);
+/// Grace period before calling `W_UW_FANAUTO` after leaving Manual/Curve on `tuxedo_io`.
+/// `W_UW_FANAUTO` clears the driver's `fans_initialized` flag, forcing the next takeover
+/// to rewrite all 96 EC table bytes (~12.6s over WMI).
+/// shortcut: after 5s in Auto BIOS takes full control and a later takeover still pays the driver init cost; upgrade only if tuxedo_io stops invalidating its table on W_UW_FANAUTO.
+const TUXEDO_AUTO_GRACE: Duration = Duration::from_secs(5);
+const AUTO_GRACE_MAX_TEMP_C: f64 = 75.0;
+const AUTO_GRACE_MIN_DUTY: u8 = 60;
 const STEP: i32 = 8;
 const DEADBAND: i32 = 2;
 pub const TEMP_MIN: i32 = 20;
@@ -192,10 +199,10 @@ fn scan_at(root: &Path) -> Vec<Channel> {
 }
 
 fn tuxedo_channels(fans: &tuxedo::Fans) -> Vec<Channel> {
-    let readout = fans.read();
-    [(1u8, readout.duty_percent(1), readout.temp1), (2u8, readout.duty_percent(2), readout.temp2)]
+    let (duty1, duty2) = fans.read_duties();
+    [(1u8, duty1), (2u8, duty2)]
         .into_iter()
-        .map(|(index, duty, _temp)| Channel {
+        .map(|(index, duty)| Channel {
             id: format!("tuxedo/fan{index}"),
             chip: "uniwill".to_owned(),
             label: Some(if index == 1 { "CPU Fan" } else { "GPU Fan" }.to_owned()),
@@ -417,6 +424,9 @@ pub struct Session {
     ec: Option<fan_ec::Ec>,
     ec_active: Option<EcActive>,
     uw: Option<tuxedo::Fans>,
+    cached_tuxedo_duties: Option<(u8, u8)>,
+    tuxedo_needs_auto: bool,
+    pending_tuxedo_auto: Option<Instant>,
     stop: bool,
 }
 
@@ -462,6 +472,9 @@ impl Session {
             ec: None,
             ec_active: None,
             uw: None,
+            cached_tuxedo_duties: None,
+            tuxedo_needs_auto: false,
+            pending_tuxedo_auto: None,
             stop: false,
         })
     }
@@ -475,6 +488,8 @@ impl Session {
 
     fn with_tuxedo(root: &Path, fans: tuxedo::Fans) -> Session {
         let channels = tuxedo_channels(&fans);
+        let d1 = channels.first().map(|c| c.duty).unwrap_or(0);
+        let d2 = channels.get(1).map(|c| c.duty).unwrap_or(d1);
         Session {
             root: root.to_owned(),
             channels,
@@ -483,6 +498,9 @@ impl Session {
             ec: None,
             ec_active: None,
             uw: Some(fans),
+            cached_tuxedo_duties: Some((d1, d2)),
+            tuxedo_needs_auto: true,
+            pending_tuxedo_auto: None,
             stop: false,
         }
     }
@@ -526,19 +544,33 @@ impl Session {
             ec,
             ec_active: None,
             uw,
+            cached_tuxedo_duties: None,
+            tuxedo_needs_auto: false,
+            pending_tuxedo_auto: None,
             stop: false,
         })
     }
 
     pub fn live_channels(&self) -> Vec<Value> {
-        let readout = self.uw.as_ref().map(|fans| fans.read());
+        self.live_channels_with(true)
+    }
+
+    fn live_channels_with(&self, refresh_tuxedo: bool) -> Vec<Value> {
+        let duties = self.uw.as_ref().map(|fans| {
+            if !refresh_tuxedo {
+                if let Some(cached) = self.cached_tuxedo_duties {
+                    return cached;
+                }
+            }
+            fans.read_duties()
+        });
         let active = self.active.as_ref().map(|active| (active.id.as_str(), active.kind));
         self.channels
             .iter()
             .map(|channel| {
                 let mut value = channel_json(channel);
-                if let (Some(index), Some(readout)) = (channel.tuxedo, readout.as_ref()) {
-                    value["duty"] = json!(readout.duty_percent(index));
+                if let (Some(index), Some((d1, d2))) = (channel.tuxedo, duties) {
+                    value["duty"] = json!(if index == 2 { d2 } else { d1 });
                 } else if let Some(raw) = number(&channel.pwm) {
                     value["duty"] = json!(percent(raw));
                 }
@@ -549,6 +581,10 @@ impl Session {
     }
 
     pub fn report(&self, note: Option<&str>) -> Value {
+        self.report_cached(note, true)
+    }
+
+    fn report_cached(&self, note: Option<&str>, refresh_tuxedo: bool) -> Value {
         let temps = chip_temps(&self.root);
         let active = self.active.as_ref().map(|active| {
             let channel = self
@@ -590,7 +626,7 @@ impl Session {
         });
         json!({
             "available": !self.channels.is_empty(),
-            "channels": self.live_channels(),
+            "channels": self.live_channels_with(refresh_tuxedo),
             "cpu_temp": cpu_temp(&temps),
             "gpu_temp": gpu_temp(&temps),
             "active": active,
@@ -600,17 +636,32 @@ impl Session {
         })
     }
 
-    fn apply(&mut self, id: &str, duty: u8) -> Result<(), String> {
-        if self
-            .channels
+    fn is_tuxedo_channel(&self, id: &str) -> bool {
+        self.channels
             .iter()
             .any(|channel| channel.id == id && channel.tuxedo.is_some())
-        {
+    }
+
+    fn effective_duty_matches(&self, id: &str, a: u8, b: u8) -> bool {
+        if self.is_tuxedo_channel(id) {
+            tuxedo::raw_from_percent(a) == tuxedo::raw_from_percent(b)
+        } else {
+            a == b
+        }
+    }
+
+    fn apply(&mut self, id: &str, duty: u8) -> Result<(), String> {
+        if self.is_tuxedo_channel(id) {
             let fans = self
                 .uw
                 .as_ref()
                 .ok_or_else(|| "tuxedo_io handle closed".to_owned())?;
-            return fans.set_duty(duty);
+            self.tuxedo_needs_auto = true;
+            self.pending_tuxedo_auto = None;
+            fans.set_duty(duty)?;
+            let eff = tuxedo::percent_from_raw(tuxedo::raw_from_percent(duty));
+            self.cached_tuxedo_duties = Some((eff, eff));
+            return Ok(());
         }
         let mode = self
             .channels
@@ -635,13 +686,13 @@ impl Session {
     }
 
     fn restore(&mut self, id: &str) -> Result<(), String> {
-        if self
-            .channels
-            .iter()
-            .any(|channel| channel.id == id && channel.tuxedo.is_some())
-        {
-            if let Some(fans) = self.uw.as_ref() {
-                fans.auto()?;
+        if self.is_tuxedo_channel(id) {
+            self.pending_tuxedo_auto = None;
+            if self.tuxedo_needs_auto {
+                if let Some(fans) = self.uw.as_ref() {
+                    fans.auto()?;
+                    self.tuxedo_needs_auto = false;
+                }
             }
             return Ok(());
         }
@@ -669,10 +720,73 @@ impl Session {
             let _ = self.restore(&id);
         }
         self.active = None;
-        if let Some(fans) = self.uw.as_ref() {
-            let _ = fans.auto();
+        self.pending_tuxedo_auto = None;
+        if self.tuxedo_needs_auto {
+            if let Some(fans) = self.uw.as_ref() {
+                if fans.auto().is_ok() {
+                    self.tuxedo_needs_auto = false;
+                }
+            }
         }
         self.ec_restore();
+    }
+
+    fn should_defer_tuxedo_auto(&self, previous_duty: Option<u8>) -> bool {
+        if self.uw.is_none() || !self.tuxedo_needs_auto {
+            return false;
+        }
+        let Some(duty) = previous_duty else {
+            return false;
+        };
+        let temps = chip_temps(&self.root);
+        let max_temp = cpu_temp(&temps)
+            .into_iter()
+            .chain(gpu_temp(&temps))
+            .fold(0.0_f64, f64::max);
+        can_defer_tuxedo_auto(duty, max_temp)
+    }
+
+    fn restore_user_auto(&mut self) -> bool {
+        let ids: Vec<String> = self.handles.keys().cloned().collect();
+        for id in ids {
+            let _ = self.restore(&id);
+        }
+        let prev_duty = self.active.take().map(|active| active.applied);
+        self.ec_restore();
+        if self.should_defer_tuxedo_auto(prev_duty) {
+            self.pending_tuxedo_auto = Some(Instant::now() + TUXEDO_AUTO_GRACE);
+            return false;
+        }
+        self.pending_tuxedo_auto = None;
+        if self.tuxedo_needs_auto {
+            if let Some(fans) = self.uw.as_ref() {
+                if fans.auto().is_ok() {
+                    self.tuxedo_needs_auto = false;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn flush_pending_tuxedo_auto(&mut self) -> Option<Value> {
+        let deadline = self.pending_tuxedo_auto?;
+        if Instant::now() < deadline {
+            return None;
+        }
+        self.pending_tuxedo_auto = None;
+        if self.active.is_some() || !self.tuxedo_needs_auto {
+            return None;
+        }
+        if let Some(fans) = self.uw.as_ref() {
+            if fans.auto().is_ok() {
+                self.tuxedo_needs_auto = false;
+                let duties = fans.read_duties();
+                self.cached_tuxedo_duties = Some(duties);
+                return Some(self.report_cached(Some("Restored BIOS/kernel automatic fan control"), false));
+            }
+        }
+        None
     }
 
     fn temp_for(&self, source: Source, id: &str) -> Option<f64> {
@@ -708,6 +822,21 @@ impl Session {
         source: Source,
         duty: u8,
     ) -> Value {
+        self.pending_tuxedo_auto = None;
+        let already_at_duty = self.active.as_ref().is_some_and(|active| {
+            active.id == id
+                && self.effective_duty_matches(id, active.applied, duty)
+                && active.last_assert.elapsed() < KEEPALIVE
+        });
+        if already_at_duty {
+            if let Some(active) = self.active.as_mut() {
+                active.kind = kind;
+                active.points = points;
+                active.source = source;
+                active.applied = duty;
+            }
+            return self.report_cached(None, false);
+        }
         match self.apply(id, duty) {
             Ok(()) => {
                 self.active = Some(Active {
@@ -718,9 +847,9 @@ impl Session {
                     applied: duty,
                     last_assert: Instant::now(),
                 });
-                self.report(None)
+                self.report_cached(None, false)
             }
-            Err(error) => self.report(Some(&error)),
+            Err(error) => self.report_cached(Some(&error), false),
         }
     }
 
@@ -798,10 +927,20 @@ impl Session {
 
     pub fn handle(&mut self, request: Request) -> Value {
         match request {
-            Request::FanStatus => self.report(None),
+            Request::FanStatus => {
+                if let Some(fans) = self.uw.as_ref() {
+                    self.cached_tuxedo_duties = Some(fans.read_duties());
+                }
+                self.report_cached(None, false)
+            }
             Request::FanRestore => {
-                self.restore_all();
-                self.report(Some("Restored BIOS/kernel automatic fan control"))
+                let refreshed = self.restore_user_auto();
+                if refreshed {
+                    if let Some(fans) = self.uw.as_ref() {
+                        self.cached_tuxedo_duties = Some(fans.read_duties());
+                    }
+                }
+                self.report_cached(Some("Restored BIOS/kernel automatic fan control"), false)
             }
             Request::FanCurve {
                 channel,
@@ -810,18 +949,20 @@ impl Session {
                 enabled,
             } => {
                 if !enabled {
-                    let _ = self.restore(&channel);
-                    if self.active.as_ref().is_some_and(|active| active.id == channel) {
-                        self.active = None;
+                    let refreshed = self.restore_user_auto();
+                    if refreshed {
+                        if let Some(fans) = self.uw.as_ref() {
+                            self.cached_tuxedo_duties = Some(fans.read_duties());
+                        }
                     }
-                    return self.report(Some("Restored automatic fan control"));
+                    return self.report_cached(Some("Restored automatic fan control"), false);
                 }
                 let points = normalize(points);
                 if points.len() < 2 {
-                    return self.report(Some("Fan curve needs at least 2 points"));
+                    return self.report_cached(Some("Fan curve needs at least 2 points"), false);
                 }
                 let Some(temp) = self.temp_for(source, &channel) else {
-                    return self.report(Some("No temperature reading available"));
+                    return self.report_cached(Some("No temperature reading available"), false);
                 };
                 let duty = curve_duty(&points, temp);
                 self.take_over(&channel, Kind::Curve, points, source, duty)
@@ -865,13 +1006,20 @@ impl Session {
                             step_towards(active.applied, curve_duty(&active.points, temp))
                         {
                             if let Err(error) = self.apply(&active.id, next) {
-                                return Some(self.report(Some(&error)));
+                                return Some(self.report_cached(Some(&error), false));
                             }
                             if let Some(active) = self.active.as_mut() {
                                 active.applied = next;
                                 active.last_assert = Instant::now();
                             }
-                            update = Some(self.report(None));
+                            update = Some(self.report_cached(None, false));
+                        } else if active.last_assert.elapsed() >= KEEPALIVE {
+                            if let Err(error) = self.apply(&active.id, active.applied) {
+                                return Some(self.report_cached(Some(&error), false));
+                            }
+                            if let Some(active) = self.active.as_mut() {
+                                active.last_assert = Instant::now();
+                            }
                         }
                     }
                 }
@@ -880,7 +1028,7 @@ impl Session {
                     // the fans back within a couple of seconds of a single write.
                     if active.last_assert.elapsed() >= KEEPALIVE {
                         if let Err(error) = self.apply(&active.id, active.applied) {
-                            return Some(self.report(Some(&error)));
+                            return Some(self.report_cached(Some(&error), false));
                         }
                         if let Some(active) = self.active.as_mut() {
                             active.last_assert = Instant::now();
@@ -929,25 +1077,87 @@ impl Session {
         requests: Receiver<Request>,
         reply: impl Fn(Value) -> io::Result<()>,
     ) -> io::Result<()> {
-        reply(self.report(Some("Fan session ready")))?;
+        reply(self.report_cached(Some("Fan session ready"), false))?;
+        let mut last_tick = Instant::now();
+        let mut pending: Vec<Request> = Vec::new();
         loop {
-            match requests.recv_timeout(TICK) {
-                Ok(request) => {
-                    let data = self.handle(request);
-                    reply(data)?;
-                    // Requests keep resetting recv_timeout; tick again so a
-                    // busy client cannot starve the manual keepalive write.
-                    let _ = self.tick();
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Some(data) = self.tick() {
-                        reply(data)?;
+            if pending.is_empty() {
+                let tick_wait = TICK.saturating_sub(last_tick.elapsed());
+                let wait = match self.pending_tuxedo_auto {
+                    Some(deadline) => tick_wait.min(deadline.saturating_duration_since(Instant::now())),
+                    None => tick_wait,
+                };
+                match requests.recv_timeout(wait) {
+                    Ok(req) => pending.push(req),
+                    Err(RecvTimeoutError::Timeout) => {
+                        while let Ok(next) = requests.try_recv() {
+                            pending.push(next);
+                        }
+                        if !pending.is_empty() {
+                            continue;
+                        }
+                        if let Some(data) = self.flush_pending_tuxedo_auto() {
+                            reply(data)?;
+                        }
+                        if last_tick.elapsed() >= TICK {
+                            if let Some(data) = self.tick() {
+                                reply(data)?;
+                            }
+                            last_tick = Instant::now();
+                        }
+                        continue;
                     }
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            while let Ok(next) = requests.try_recv() {
+                pending.push(next);
+            }
+            let batch = coalesce_requests(std::mem::take(&mut pending));
+            let mut batch_iter = batch.into_iter();
+            while let Some(request) = batch_iter.next() {
+                let keep_reply = matches!(request, Request::FanEcDump);
+                let resets_tick = is_mode_request(&request)
+                    || matches!(request, Request::FanEcApply { .. } | Request::FanEcRestore);
+                let data = self.handle(request);
+                if resets_tick {
+                    last_tick = Instant::now();
+                }
+                if self.stop {
+                    reply(data)?;
+                    break;
+                }
+                while let Ok(next) = requests.try_recv() {
+                    pending.push(next);
+                }
+                // Skip broadcasting a stale state when a newer mode/curve command
+                // already queued while EC/WMI hardware I/O was blocking.
+                let superseded = !keep_reply && pending.iter().any(is_mode_request);
+                if !superseded {
+                    reply(data)?;
+                }
+                if !pending.is_empty() {
+                    let mut rest: Vec<Request> = batch_iter.collect();
+                    rest.append(&mut pending);
+                    pending = rest;
+                    break;
+                }
             }
             if self.stop {
                 break;
+            }
+            if !pending.iter().any(is_mode_request) {
+                if let Some(data) = self.flush_pending_tuxedo_auto() {
+                    reply(data)?;
+                }
+                // Keep manual/curve keepalive alive under status-polling bursts, without running
+                // a stale tick ahead of an already-queued mode change.
+                if last_tick.elapsed() >= TICK {
+                    if let Some(data) = self.tick() {
+                        reply(data)?;
+                    }
+                    last_tick = Instant::now();
+                }
             }
         }
         self.restore_all();
@@ -1046,14 +1256,20 @@ impl Session {
         });
 
         loop {
-            match requests.recv_timeout(TICK) {
+            let wait = match self.pending_tuxedo_auto {
+                Some(deadline) => TICK.min(deadline.saturating_duration_since(Instant::now())),
+                None => TICK,
+            };
+            match requests.recv_timeout(wait) {
                 Ok((request, reply)) => {
                     let data = self.handle(request);
                     let _ = reply.send(data);
+                    let _ = self.flush_pending_tuxedo_auto();
                     // Busy clients reset recv_timeout; keep the keepalive going.
                     let _ = self.tick();
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    let _ = self.flush_pending_tuxedo_auto();
                     self.tick();
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -1327,6 +1543,52 @@ pub fn ensure_daemon(helper: &Path) -> Result<(), String> {
     Err("Fan daemon did not become ready within 10s".to_owned())
 }
 
+fn can_defer_tuxedo_auto(previous_duty: u8, max_temp_c: f64) -> bool {
+    !(max_temp_c >= AUTO_GRACE_MAX_TEMP_C && previous_duty < AUTO_GRACE_MIN_DUTY)
+}
+
+fn is_mode_request(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::FanCurve { .. }
+            | Request::FanManual { .. }
+            | Request::FanRestore
+            | Request::FanStop
+    )
+}
+
+fn req_group(req: &Request) -> Option<u8> {
+    match req {
+        Request::FanCurve { .. } | Request::FanManual { .. } | Request::FanRestore => Some(1),
+        Request::FanEcApply { .. } | Request::FanEcRestore => Some(2),
+        Request::FanEcDump => Some(3),
+        Request::FanStatus => Some(4),
+        Request::FanStop => None,
+    }
+}
+
+/// Collapse superseded queued requests so slow EC/WMI writes never pile up behind
+/// rapid curve edits and stall switching back to Manual or Auto (BIOS).
+fn coalesce_requests(batch: Vec<Request>) -> Vec<Request> {
+    let mut kept: Vec<Request> = Vec::with_capacity(batch.len());
+    for req in batch {
+        if matches!(req, Request::FanStop) {
+            return vec![Request::FanStop];
+        }
+        if matches!(req, Request::FanRestore) {
+            // FanRestore invokes restore_all(), superseding prior EC commands too.
+            kept.retain(|prev| !matches!(req_group(prev), Some(1 | 2 | 4)));
+        } else if let Some(group) = req_group(&req) {
+            kept.retain(|prev| req_group(prev) != Some(group));
+        }
+        kept.push(req);
+    }
+    if kept.iter().any(|r| matches!(req_group(r), Some(1 | 2))) {
+        kept.retain(|r| !matches!(r, Request::FanStatus));
+    }
+    kept
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.restore_all();
@@ -1387,5 +1649,143 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(req, Request::FanEcApply { duty: Some(50), .. }));
+    }
+
+    #[test]
+    fn coalesce_requests_collapses_curve_burst_and_keeps_latest_mode() {
+        let curve = |d: i32| Request::FanCurve {
+            channel: "tuxedo/fan1".into(),
+            points: vec![Point { c: 30, duty: d }, Point { c: 80, duty: 100 }],
+            source: Source::Cpu,
+            enabled: true,
+        };
+
+        // Burst of curves followed by FanRestore collapses directly to FanRestore.
+        let mut burst: Vec<Request> = (0..50).map(curve).collect();
+        burst.push(Request::FanStatus);
+        burst.push(Request::FanRestore);
+        let res = coalesce_requests(burst);
+        assert_eq!(res.len(), 1);
+        assert!(matches!(res[0], Request::FanRestore));
+
+        // Burst of curves followed by Manual collapses to the latest Manual.
+        let res = coalesce_requests(vec![
+            curve(30),
+            curve(40),
+            Request::FanManual { channel: "tuxedo/fan1".into(), duty: 35 },
+            Request::FanManual { channel: "tuxedo/fan1".into(), duty: 60 },
+        ]);
+        assert_eq!(res.len(), 1);
+        assert!(matches!(res[0], Request::FanManual { duty: 60, .. }));
+
+        // FanEcDump is preserved alongside a fan restore, while redundant FanStatus drops.
+        let res = coalesce_requests(vec![
+            Request::FanEcDump,
+            curve(45),
+            Request::FanStatus,
+            Request::FanRestore,
+        ]);
+        assert_eq!(res.len(), 2);
+        assert!(matches!(res[0], Request::FanEcDump));
+        assert!(matches!(res[1], Request::FanRestore));
+
+        // Multiple FanStatus collapse to one; FanStop supersedes everything.
+        let res = coalesce_requests(vec![Request::FanStatus, Request::FanStatus]);
+        assert_eq!(res.len(), 1);
+        assert!(matches!(res[0], Request::FanStatus));
+
+        let res = coalesce_requests(vec![curve(50), Request::FanStop, Request::FanRestore]);
+        assert_eq!(res.len(), 1);
+        assert!(matches!(res[0], Request::FanStop));
+    }
+
+    #[test]
+    fn session_run_coalesces_burst_to_final_restore() {
+        let dir = std::env::temp_dir().join(format!("revo-fan-test-{}", std::process::id()));
+        let hwmon = dir.join("hwmon0");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&hwmon).unwrap();
+        fs::write(hwmon.join("name"), "k10temp\n").unwrap();
+        fs::write(hwmon.join("pwm1"), "128\n").unwrap();
+        fs::write(hwmon.join("pwm1_enable"), "2\n").unwrap();
+        fs::write(hwmon.join("temp1_input"), "60000\n").unwrap();
+
+        let session = Session::open_pwm_at(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        for d in 20..70 {
+            tx.send(Request::FanCurve {
+                channel: "hwmon0/pwm1".into(),
+                points: vec![Point { c: 30, duty: d }, Point { c: 80, duty: 100 }],
+                source: Source::Cpu,
+                enabled: true,
+            })
+            .unwrap();
+        }
+        tx.send(Request::FanRestore).unwrap();
+        tx.send(Request::FanStop).unwrap();
+        drop(tx);
+
+        let replies = std::sync::Mutex::new(Vec::<Value>::new());
+        session
+            .run(rx, |v| {
+                replies.lock().unwrap().push(v);
+                Ok(())
+            })
+            .unwrap();
+
+        let replies = replies.into_inner().unwrap();
+        // Ready + single coalesced FanStop (never replayed 50 intermediate curves).
+        assert_eq!(replies.len(), 2);
+        assert!(replies.last().unwrap()["active"].is_null());
+        assert_eq!(fs::read_to_string(hwmon.join("pwm1_enable")).unwrap().trim(), "2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defer_tuxedo_auto_respects_thermal_guard() {
+        assert!(can_defer_tuxedo_auto(45, 55.0));
+        assert!(can_defer_tuxedo_auto(70, 82.0));
+        assert!(!can_defer_tuxedo_auto(30, 75.0));
+        assert!(!can_defer_tuxedo_auto(59, 85.0));
+    }
+
+    #[test]
+    fn manual_curve_same_duty_switch_updates_kind_without_rewrite() {
+        let dir = std::env::temp_dir().join(format!("revo-fan-fastswitch-{}", std::process::id()));
+        let hwmon = dir.join("hwmon0");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&hwmon).unwrap();
+        fs::write(hwmon.join("name"), "k10temp\n").unwrap();
+        fs::write(hwmon.join("pwm1"), "128\n").unwrap();
+        fs::write(hwmon.join("pwm1_enable"), "2\n").unwrap();
+        fs::write(hwmon.join("temp1_input"), "60000\n").unwrap();
+
+        let mut session = Session::open_pwm_at(&dir).unwrap();
+        let rep = session.handle(Request::FanManual {
+            channel: "hwmon0/pwm1".into(),
+            duty: 60,
+        });
+        assert_eq!(rep["active"]["kind"], "manual");
+        assert_eq!(rep["active"]["duty"], 60);
+
+        // Overwrite pwm1 to a sentinel to prove the same-duty Manual -> Curve switch skips I/O.
+        fs::write(hwmon.join("pwm1"), "111\n").unwrap();
+        let rep = session.handle(Request::FanCurve {
+            channel: "hwmon0/pwm1".into(),
+            points: vec![Point { c: 30, duty: 60 }, Point { c: 80, duty: 60 }],
+            source: Source::Cpu,
+            enabled: true,
+        });
+        assert_eq!(rep["active"]["kind"], "curve");
+        assert_eq!(rep["active"]["duty"], 60);
+        assert_eq!(fs::read_to_string(hwmon.join("pwm1")).unwrap().trim(), "111");
+
+        // Once KEEPALIVE elapses in Curve mode at constant temp, tick() re-asserts pwm1.
+        session.active.as_mut().unwrap().last_assert = Instant::now() - KEEPALIVE - Duration::from_millis(10);
+        assert!(session.tick().is_none());
+        assert_eq!(fs::read_to_string(hwmon.join("pwm1")).unwrap().trim(), raw_duty(60).to_string());
+
+        session.restore_all();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
