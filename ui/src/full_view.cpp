@@ -106,12 +106,12 @@ void FullView::build() {
     lbl_diff_ = diff_bar_->add<Label>(pal, "", 11.5, false, true, false);
     lbl_diff_->set_flex_grow(1.0);
     lbl_diff_->set_ellipsize(true);
-    auto* btn_disc = diff_bar_->add<Button>(pal, i18n_->t("Discard"), ButtonVariant::Default);
-    btn_disc->set_on_click([this]() {
+    btn_diff_disc_ = diff_bar_->add<Button>(pal, i18n_->t("Discard"), ButtonVariant::Default);
+    btn_diff_disc_->set_on_click([this]() {
         if (act_.discard_tuning) act_.discard_tuning();
     });
-    auto* btn_apply = diff_bar_->add<Button>(pal, i18n_->t("Apply Tuning (Root)"), ButtonVariant::Primary);
-    btn_apply->set_on_click([this]() {
+    btn_diff_apply_ = diff_bar_->add<Button>(pal, i18n_->t("Apply Tuning (Root)"), ButtonVariant::Primary);
+    btn_diff_apply_->set_on_click([this]() {
         if (act_.apply_tuning) act_.apply_tuning(true);
     });
 
@@ -991,7 +991,14 @@ void FullView::build() {
             slider_gpu_cmin_->set_value_text(buf);
             if (syncing_) return;
             state_->gpu_draft.lock_min_mhz = m;
-            if (state_->gpu_draft.lock_max_mhz < m) state_->gpu_draft.lock_max_mhz = m;
+            if (state_->gpu_draft.lock_max_mhz < m) {
+                state_->gpu_draft.lock_max_mhz = m;
+                bool prev = syncing_;
+                syncing_ = true;
+                slider_gpu_cmax_->set_value(m, false);
+                slider_gpu_cmax_->set_value_text(buf);
+                syncing_ = prev;
+            }
             refresh_diff_bar();
         });
 
@@ -1003,7 +1010,14 @@ void FullView::build() {
             slider_gpu_cmax_->set_value_text(buf);
             if (syncing_) return;
             state_->gpu_draft.lock_max_mhz = m;
-            if (state_->gpu_draft.lock_min_mhz > m) state_->gpu_draft.lock_min_mhz = m;
+            if (state_->gpu_draft.lock_min_mhz > m) {
+                state_->gpu_draft.lock_min_mhz = m;
+                bool prev = syncing_;
+                syncing_ = true;
+                slider_gpu_cmin_->set_value(m, false);
+                slider_gpu_cmin_->set_value_text(buf);
+                syncing_ = prev;
+            }
             refresh_diff_bar();
         });
 
@@ -1247,7 +1261,8 @@ void FullView::build() {
 
 void FullView::refresh_diff_bar() {
     auto diffs = state_->pending_tuning_diffs();
-    diff_bar_->set_visible(!diffs.empty());
+    bool busy = state_->tuning_busy;
+    diff_bar_->set_visible(!diffs.empty() || busy);
     if (!diffs.empty()) {
         std::string text;
         for (size_t i = 0; i < diffs.size(); ++i) {
@@ -1255,6 +1270,13 @@ void FullView::refresh_diff_bar() {
             text += diffs[i];
         }
         lbl_diff_->set_text(text);
+    } else if (busy) {
+        lbl_diff_->set_text(i18n_->t("Applying..."));
+    }
+    if (btn_diff_disc_) btn_diff_disc_->set_enabled(!busy);
+    if (btn_diff_apply_) {
+        btn_diff_apply_->set_enabled(!busy && !diffs.empty());
+        btn_diff_apply_->set_label(i18n_->t(busy ? "Applying..." : "Apply Tuning (Root)"));
     }
 }
 

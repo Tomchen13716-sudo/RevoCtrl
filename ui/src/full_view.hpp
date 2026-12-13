@@ -58,6 +58,8 @@ private:
     // Sticky top diff banner
     Box* diff_bar_ = nullptr;
     Label* lbl_diff_ = nullptr;
+    Button* btn_diff_disc_ = nullptr;
+    Button* btn_diff_apply_ = nullptr;
 
     // Section containers
     Box* sec_overview_ = nullptr;

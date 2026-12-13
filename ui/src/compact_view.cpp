@@ -542,12 +542,17 @@ void CompactView::update_cpu_apply_btn() {
     for (const auto& d : diffs) {
         if (d.rfind("CPU", 0) == 0 || d == "amd_pstate") has_cpu = true;
     }
-    btn_apply_cpu_->set_visible(has_cpu);
+    bool busy = state_->tuning_busy;
+    btn_apply_cpu_->set_visible(has_cpu || busy);
+    btn_apply_cpu_->set_enabled(!busy && has_cpu);
+    btn_apply_cpu_->set_label(i18n_->t(busy ? "Applying..." : "Apply"));
 }
 
 void CompactView::refresh_labels() {
     if (btn_expand_) btn_expand_->set_label(i18n_->t("Expand Full View"));
-    if (btn_apply_cpu_) btn_apply_cpu_->set_label(i18n_->t("Apply"));
+    if (btn_apply_cpu_) {
+        btn_apply_cpu_->set_label(i18n_->t(state_->tuning_busy ? "Applying..." : "Apply"));
+    }
 }
 
 void CompactView::refresh() {

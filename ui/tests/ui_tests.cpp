@@ -165,6 +165,46 @@ void test_state() {
     CHECK(cfg["cpu"]["policies"].as_arr()[0]["maxFreqKhz"].as_int() == 4800000);
     CHECK(cfg["gpu"]["powerLimitW"].as_int() == 130);
 
+    // Locked core + memory clocks + power limit must survive live sync without snapping back
+    auto& gpu0 = st.tuning["gpu"]["gpus"].mut_arr()[0];
+    gpu0["lock_gpu_min_mhz"] = 2000;
+    gpu0["lock_gpu_max_mhz"] = 2600;
+    gpu0["lock_mem_min_mhz"] = 5000;
+    gpu0["lock_mem_max_mhz"] = 5000;
+    gpu0["power_limit_w"] = 130;
+    st.sync_tuning_from_live(true);
+    CHECK(st.gpu_draft.lock_core);
+    CHECK(st.gpu_draft.lock_min_mhz == 2000);
+    CHECK(st.gpu_draft.lock_max_mhz == 2600);
+    CHECK(st.gpu_draft.mem_lock_mhz == 5000);
+    CHECK(st.gpu_draft.power_w == 130);
+    CHECK(st.pending_tuning_diffs().empty());
+
+    // Hidden parent must disable child button interaction
+    rc::ThemeEngine th;
+    th.apply("dark", "#0A84FF");
+    auto box = std::make_unique<rc::Box>(th.palette_ptr(), rc::Orientation::Horizontal, 4.0);
+    auto* child_btn = box->add<rc::Button>(th.palette_ptr(), "Apply", rc::ButtonVariant::Primary);
+    CHECK(child_btn->is_effectively_enabled());
+    box->set_visible(false);
+    CHECK(!child_btn->is_effectively_enabled());
+
+    // Changing both power limit and clocks keeps all fields in build_tuning_config(true)
+    st.gpu_draft.power_w = 100;
+    st.gpu_draft.lock_min_mhz = 1800;
+    auto combined_cfg = st.build_tuning_config(true);
+    CHECK(combined_cfg["gpu"]["powerLimitW"].as_int() == 100);
+    CHECK(combined_cfg["gpu"]["lockGpuClocks"]["min"].as_int() == 1800);
+    CHECK(combined_cfg["gpu"]["lockGpuClocks"]["max"].as_int() == 2600);
+
+    // Resetting locks emits both resetGpuClocks and resetMemoryClocks
+    st.sync_tuning_from_live(true);
+    st.gpu_draft.lock_core = false;
+    st.gpu_draft.mem_lock_mhz = 0;
+    auto reset_cfg = st.build_tuning_config(true);
+    CHECK(reset_cfg["gpu"]["resetGpuClocks"].as_bool(false));
+    CHECK(reset_cfg["gpu"]["resetMemoryClocks"].as_bool(false));
+
     st.pbo_draft.co_loaded = true;
     st.pbo_draft.per_core_co = {-20, -20, -20};
     int uni = 0;

@@ -469,6 +469,7 @@ struct SharedState {
 
 impl SharedState {
     fn new(prefs: UiPrefs) -> Self {
+        tuning::ensure_runtime_dir();
         let fan_initial = fan::status();
         Self {
             smu_last: load_smu_last(),

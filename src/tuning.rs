@@ -176,8 +176,29 @@ fn gpu_row(line: &str) -> Option<Value> {
         "utilization": number(4),
         "lock_gpu_min_mhz": null,
         "lock_gpu_max_mhz": null,
+        "lock_mem_min_mhz": null,
+        "lock_mem_max_mhz": null,
         "supported_mem_clocks": [],
     }))
+}
+
+fn merge_gpu_runtime_targets(row: &mut Value) {
+    if !row["software_cap_w"].is_null() {
+        row["power_limit_w"] = Value::Null;
+        row["software_cap_w"] = Value::Null;
+    }
+    if row["power_limit_w"].is_null() {
+        if let Some(target) = gpu_power_target() {
+            row["power_limit_w"] = Value::from(target);
+            row["software_cap_w"] = Value::from(target);
+        }
+    }
+    let gpu_lock = gpu_clock_target();
+    row["lock_gpu_min_mhz"] = gpu_lock.map_or(Value::Null, |pair| Value::from(pair.min));
+    row["lock_gpu_max_mhz"] = gpu_lock.map_or(Value::Null, |pair| Value::from(pair.max));
+    let mem_lock = gpu_mem_clock_target();
+    row["lock_mem_min_mhz"] = mem_lock.map_or(Value::Null, |pair| Value::from(pair.min));
+    row["lock_mem_max_mhz"] = mem_lock.map_or(Value::Null, |pair| Value::from(pair.max));
 }
 
 fn gpu_status() -> Value {
@@ -188,21 +209,18 @@ fn gpu_status() -> Value {
         rt,
         crate::telemetry::GpuRuntime::Suspended | crate::telemetry::GpuRuntime::NotDetected
     ) {
-        if let Some(cached) = LAST_GPU.lock().unwrap().clone() {
+        if let Some(mut cached) = LAST_GPU.lock().unwrap().clone() {
+            if let Some(row) = cached["gpus"].as_array_mut().and_then(|gpus| gpus.first_mut()) {
+                merge_gpu_runtime_targets(row);
+            }
             return cached;
         }
     } else {
         let query = format!("--query-gpu={}", GPU_FIELDS.replace([' ', '\n'], ""));
         let rows = nvidia(&[&query, "--format=csv,noheader,nounits"]).unwrap_or_default();
         let mut gpus: Vec<Value> = rows.lines().filter_map(gpu_row).collect();
-        // Mobile GPUs report no NVML limit; surface the live software cap instead.
-        if let Some(target) = gpu_power_target() {
-            if let Some(row) = gpus.first_mut() {
-                if row["power_limit_w"].is_null() {
-                    row["power_limit_w"] = Value::from(target);
-                    row["software_cap_w"] = Value::from(target);
-                }
-            }
+        if let Some(row) = gpus.first_mut() {
+            merge_gpu_runtime_targets(row);
         }
         if !gpus.is_empty() {
             let val = json!({ "available": true, "gpus": gpus });
@@ -222,7 +240,7 @@ fn gpu_status() -> Value {
                 (key.trim() == wanted).then(|| value.trim().to_owned())
             })
         };
-        gpus.push(json!({
+        let mut row = json!({
             "index": field("Device Minor").and_then(|value| value.parse::<u64>().ok()).unwrap_or(0),
             "name": field("Model").unwrap_or_default(),
             "persistence": null,
@@ -241,8 +259,14 @@ fn gpu_status() -> Value {
             "utilization": null,
             "lock_gpu_min_mhz": null,
             "lock_gpu_max_mhz": null,
+            "lock_mem_min_mhz": null,
+            "lock_mem_max_mhz": null,
             "supported_mem_clocks": [],
-        }));
+        });
+        if gpus.is_empty() {
+            merge_gpu_runtime_targets(&mut row);
+        }
+        gpus.push(row);
     }
     json!({ "available": !gpus.is_empty(), "gpus": gpus })
 }
@@ -445,11 +469,20 @@ pub struct PowerRequest {
     pub domains: Vec<PowerDomainRequest>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ClockPair {
     pub min: u64,
     pub max: u64,
+}
+
+impl ClockPair {
+    fn normalized(self) -> Self {
+        Self {
+            min: self.min.min(self.max),
+            max: self.min.max(self.max),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -674,6 +707,60 @@ fn runtime_uid() -> u32 {
         .unwrap_or_else(|| unsafe { libc::geteuid() })
 }
 
+fn runtime_gid(uid: u32) -> u32 {
+    if uid == 0 {
+        return 0;
+    }
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 1024];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc == 0 && !result.is_null() {
+        unsafe { (*result).pw_gid }
+    } else {
+        uid
+    }
+}
+
+fn chown_fd_to_runtime_user(fd: libc::c_int) {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let uid = runtime_uid();
+    if uid == 0 {
+        return;
+    }
+    let gid = runtime_gid(uid);
+    unsafe {
+        libc::fchown(fd, uid, gid);
+    }
+}
+
+fn chown_runtime_dir(dir: &Path) {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let uid = runtime_uid();
+    if uid == 0 {
+        return;
+    }
+    let Ok(cpath) = std::ffi::CString::new(dir.as_os_str().to_string_lossy().as_bytes()) else {
+        return;
+    };
+    let gid = runtime_gid(uid);
+    unsafe {
+        libc::lchown(cpath.as_ptr(), uid, gid);
+    }
+}
+
 fn runtime_state_dir() -> PathBuf {
     // pkexec scrubs XDG_RUNTIME_DIR; the helper must land in the caller's runtime dir.
     if std::env::var_os("PKEXEC_UID").is_none() {
@@ -699,10 +786,15 @@ fn runtime_state_dir() -> PathBuf {
 /// daemon can both reach the control files.
 pub fn ensure_runtime_dir() {
     let dir = runtime_state_dir();
-    if !dir.is_dir() {
-        let _ = fs::create_dir_all(&dir);
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => return,
+        Ok(_) => {}
+        Err(_) => {
+            let _ = fs::create_dir_all(&dir);
+        }
     }
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    chown_runtime_dir(&dir);
 }
 
 fn gpu_power_target_path() -> PathBuf {
@@ -711,6 +803,14 @@ fn gpu_power_target_path() -> PathBuf {
 
 fn gpu_power_lock_path() -> PathBuf {
     runtime_state_dir().join("gpu-power.lock")
+}
+
+fn gpu_clock_target_path() -> PathBuf {
+    runtime_state_dir().join("gpu-clock.target")
+}
+
+fn gpu_mem_clock_target_path() -> PathBuf {
+    runtime_state_dir().join("gpu-mem-clock.target")
 }
 
 /// Daemon control socket, resolved next to the runtime state dir.
@@ -752,6 +852,39 @@ fn open_owned_no_follow(path: &Path, create: bool) -> io::Result<File> {
     Ok(file)
 }
 
+fn write_runtime_file(path: &Path, contents: &str) -> Result<(), String> {
+    ensure_runtime_dir();
+    let mut file = open_owned_no_follow(path, true)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    chown_fd_to_runtime_user(file.as_raw_fd());
+    use std::io::{Seek, Write};
+    file.set_len(0)
+        .and_then(|()| file.seek(io::SeekFrom::Start(0)))
+        .and_then(|_| file.write_all(contents.as_bytes()))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn read_clock_target(path: &Path) -> Option<ClockPair> {
+    let file = open_owned_no_follow(path, false).ok()?;
+    let mut buf = String::new();
+    file.take(128).read_to_string(&mut buf).ok()?;
+    let (low, high) = buf.trim().split_once(',')?;
+    let a = low.trim().parse::<u64>().ok()?;
+    let b = high.trim().parse::<u64>().ok()?;
+    Some(ClockPair {
+        min: a.min(b),
+        max: a.max(b),
+    })
+}
+
+pub fn gpu_clock_target() -> Option<ClockPair> {
+    read_clock_target(&gpu_clock_target_path())
+}
+
+pub fn gpu_mem_clock_target() -> Option<ClockPair> {
+    read_clock_target(&gpu_mem_clock_target_path())
+}
+
 /// Watt target of the running software cap, `None` when no governor is active.
 pub fn gpu_power_target() -> Option<f64> {
     let file = open_owned_no_follow(&gpu_power_target_path(), false).ok()?;
@@ -768,25 +901,48 @@ pub fn gpu_power_release() {
     let _ = fs::remove_file(gpu_power_target_path());
 }
 
-/// Release and wait until the governor is gone, so a new clock lock sticks.
-fn gpu_power_target_clear() {
-    gpu_power_release();
-    wait_governor_exit(Duration::from_millis(1500));
+fn pid_is_power_governor(pid: i32) -> bool {
+    if pid <= 1 || pid == std::process::id() as i32 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    bytes
+        .split(|&b| b == 0)
+        .any(|arg| arg == b"--gpu-power-governor")
 }
 
-fn wait_governor_exit(timeout: Duration) {
-    let Ok(file) = open_owned_no_follow(&gpu_power_lock_path(), true) else {
-        return;
+/// Stop any running power governor without wiping `gpu-power.target`, returning
+/// `true` if a live governor held the lock.
+fn stop_power_governor() -> bool {
+    let lock_path = gpu_power_lock_path();
+    let Ok(file) = open_owned_no_follow(&lock_path, false) else {
+        return false;
     };
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        let acquired = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-        if acquired {
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        return false;
     }
+    let mut pid_buf = String::new();
+    if (&file).take(32).read_to_string(&mut pid_buf).is_ok() {
+        if let Ok(pid) = pid_buf.trim().parse::<i32>() {
+            if pid_is_power_governor(pid) {
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    true
 }
 
 fn gpu_power_limits(index: &str) -> (f64, f64) {
@@ -825,8 +981,8 @@ fn gpu_power_sample(index: &str) -> Option<(f64, u64)> {
     (power.is_finite() && sm_max > GPU_CLOCK_FLOOR_MHZ).then_some((power, sm_max))
 }
 
-/// Next SM clock ceiling for the measured draw, `None` when the target is the
-/// full ceiling (the governor then just resets the clocks).
+/// Next SM clock ceiling for the measured draw inside `[floor, ceiling]`, or
+/// `None` when unlocked and the target is at the full ceiling (unlocking SM).
 ///
 /// The SM clock tracks roughly linear with power inside the cap window, so a
 /// square-root ratio converges in a handful of ticks without overshooting.
@@ -836,11 +992,18 @@ fn next_clock_cap(
     target_w: f64,
     max_w: f64,
     sm_max: u64,
-) -> Option<u64> {
-    let floor = (GPU_CLOCK_FLOOR_MHZ as f64).min(sm_max as f64);
-    let ceiling = sm_max as f64;
+    clock_lock: Option<ClockPair>,
+) -> Option<(u64, u64)> {
+    let floor_u64 = clock_lock
+        .map_or(GPU_CLOCK_FLOOR_MHZ, |pair| pair.min.max(GPU_CLOCK_FLOOR_MHZ))
+        .min(sm_max);
+    let ceil_u64 = clock_lock
+        .map_or(sm_max, |pair| pair.max.min(sm_max))
+        .max(floor_u64);
+    let floor = floor_u64 as f64;
+    let ceiling = ceil_u64 as f64;
     if target_w >= max_w - 0.5 {
-        return None;
+        return clock_lock.map(|_| (floor_u64, ceil_u64));
     }
     let current = (current as f64).clamp(floor, ceiling);
     let target = target_w.clamp(1.0, max_w);
@@ -852,7 +1015,10 @@ fn next_clock_cap(
     let (low, high) = if ratio >= 1.0 { (1.0, 1.12) } else { (0.85, 1.0) };
     let step = ratio.clamp(low, high);
     let capped = (current * step).clamp(floor, ceiling);
-    Some((capped.round() as u64).clamp(GPU_CLOCK_FLOOR_MHZ, sm_max))
+    Some((
+        floor_u64,
+        (capped.round() as u64).clamp(floor_u64, ceil_u64),
+    ))
 }
 
 fn nvidia_ok(args: &[&str]) -> bool {
@@ -871,14 +1037,21 @@ fn nvidia_ok(args: &[&str]) -> bool {
 pub fn run_power_governor(index: &str) -> Result<(), String> {
     ensure_runtime_dir();
     let lock_path = gpu_power_lock_path();
-    let lock = open_owned_no_follow(&lock_path, true)
+    let mut lock = open_owned_no_follow(&lock_path, true)
         .map_err(|error| format!("{}: {error}", lock_path.display()))?;
+    chown_fd_to_runtime_user(lock.as_raw_fd());
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         // Another governor already owns the cap.
         return Ok(());
     }
+    {
+        use std::io::{Seek, Write};
+        let _ = lock.set_len(0);
+        let _ = lock.seek(io::SeekFrom::Start(0));
+        let _ = writeln!(lock, "{}", std::process::id());
+    }
     let (min_w, max_w) = gpu_power_limits(index);
-    let mut applied: Option<u64> = None;
+    let mut applied: Option<(u64, u64)> = None;
     let mut misses = 0u32;
     let mut ticks = 0u32;
     let mut orphaned = 0u32;
@@ -896,6 +1069,15 @@ pub fn run_power_governor(index: &str) -> Result<(), String> {
                 orphaned = 0;
             }
         }
+        if matches!(
+            crate::telemetry::nvidia_runtime_status(),
+            crate::telemetry::GpuRuntime::Suspended
+        ) {
+            // Do not wake a suspended dGPU or delete the user's power cap while idle.
+            applied = None;
+            thread::sleep(GPU_POWER_TICK);
+            continue;
+        }
         let Some((power, sm_max)) = gpu_power_sample(index) else {
             misses += 1;
             if misses > 30 {
@@ -906,14 +1088,17 @@ pub fn run_power_governor(index: &str) -> Result<(), String> {
         };
         misses = 0;
         let target = target.clamp(min_w.max(1.0), max_w.max(min_w.max(1.0)));
-        let current = applied.unwrap_or(sm_max);
-        match next_clock_cap(current, power, target, max_w, sm_max) {
-            Some(cap) => {
-                let stale = applied.is_none_or(|last| last.abs_diff(cap) >= GPU_CLOCK_DEADBAND_MHZ);
+        let clock_lock = gpu_clock_target();
+        let current = applied.map_or(sm_max, |(_, ceiling)| ceiling);
+        match next_clock_cap(current, power, target, max_w, sm_max, clock_lock) {
+            Some((floor, cap)) => {
+                let stale = applied.is_none_or(|(last_floor, last_cap)| {
+                    last_floor != floor || last_cap.abs_diff(cap) >= GPU_CLOCK_DEADBAND_MHZ
+                });
                 if stale {
-                    let window = format!("{GPU_CLOCK_FLOOR_MHZ},{cap}");
+                    let window = format!("{floor},{cap}");
                     if nvidia_ok(&["-i", index, "-lgc", &window]) {
-                        applied = Some(cap);
+                        applied = Some((floor, cap));
                         rejected = 0;
                     } else {
                         rejected += 1;
@@ -932,20 +1117,16 @@ pub fn run_power_governor(index: &str) -> Result<(), String> {
         thread::sleep(GPU_POWER_TICK);
     }
     if applied.is_some() {
-        let _ = nvidia(&["-i", index, "-rgc"]);
+        restore_gpu_clock_window(index);
     }
     if gpu_power_target().is_some() {
-        // Exiting without a release (GPU gone, -lgc refused): drop a stale cap.
+        // Exiting without a release (daemon gone, GPU gone, -lgc refused): drop stale cap.
         gpu_power_release();
     }
     Ok(())
 }
 
-fn start_power_governor(index: &str, watts: f64) -> Result<String, String> {
-    ensure_runtime_dir();
-    let target_path = gpu_power_target_path();
-    fs::write(&target_path, format!("{watts:.1}"))
-        .map_err(|error| format!("{}: {error}", target_path.display()))?;
+fn spawn_power_governor(index: &str) -> Result<(), String> {
     let helper = std::env::current_exe().map_err(|error| format!("governor: {error}"))?;
     let mut command = Command::new(helper);
     command
@@ -963,91 +1144,149 @@ fn start_power_governor(index: &str, watts: f64) -> Result<String, String> {
             .spawn()
             .map_err(|error| format!("governor: {error}"))?;
     }
-    Ok(format!(
-        "Firmware refuses the NVML power limit; regulating the SM clock to hold {watts:.0} W"
-    ))
+    Ok(())
 }
 
-fn apply_power_limit(index: u32, watts: f64, clock_managed: bool, report: &mut Report) {
-    let index = index.to_string();
-    let label = "gpu/power-limit";
-    match nvidia(&["-i", &index, "-pl", &watts.to_string()]) {
+fn apply_nvidia_call(index: &str, label: &str, arguments: &[&str], report: &mut Report) -> bool {
+    let mut full = vec!["-i", index];
+    full.extend_from_slice(arguments);
+    match nvidia(&full) {
         Ok(output) => {
             let lowered = output.to_lowercase();
-            if lowered.contains("not supported") || lowered.contains("not permitted") {
-                if clock_managed {
-                    report.record(
-                        label,
-                        Err("GPU clocks are locked; clear the clock lock to use the power cap"
-                            .to_owned()),
-                    );
+            if ["not supported", "not permitted", "insufficient permissions", "invalid ", "unable to "]
+                .iter()
+                .any(|needle| lowered.contains(needle))
+            {
+                let hint = if lowered.contains("power management limit is not supported") {
+                    "Laptop GPU power limit is firmware-managed; use GPU clock lock (-lgc) instead"
                 } else {
-                    report.record(label, start_power_governor(&index, watts));
-                }
+                    output.trim()
+                };
+                report.record(label, Err(hint.to_owned()));
+                false
             } else {
-                gpu_power_target_clear();
                 report.record(label, Ok(output));
+                true
             }
         }
-        Err(error) => report.record(label, Err(error)),
+        Err(error) => {
+            report.record(label, Err(error));
+            false
+        }
     }
+}
+
+fn restore_gpu_clock_window(index: &str) {
+    if let Some(pair) = gpu_clock_target() {
+        let _ = nvidia(&["-i", index, "-lgc", &format!("{},{}", pair.min, pair.max)]);
+    } else {
+        let _ = nvidia(&["-i", index, "-rgc"]);
+    }
+}
+
+fn sync_governor_or_restore_clocks(
+    index: &str,
+    was_governed: bool,
+    touched_clocks: bool,
+) -> Result<(), String> {
+    if let Some(target) = gpu_power_target() {
+        let (min_w, max_w) = gpu_power_limits(index);
+        let clamped = target.clamp(min_w.max(1.0), max_w.max(min_w.max(1.0)));
+        if clamped < max_w - 0.5 {
+            spawn_power_governor(index)?;
+            return Ok(());
+        }
+    }
+    if was_governed && !touched_clocks {
+        restore_gpu_clock_window(index);
+    }
+    Ok(())
 }
 
 fn apply_gpu(request: &GpuRequest, report: &mut Report) {
-    let index = request.index.unwrap_or(0);
+    let index_str = request.index.unwrap_or(0).to_string();
     let clock_managed =
         request.lock_gpu_clocks.is_some() || request.reset_gpu_clocks == Some(true);
-    if clock_managed {
-        // An explicit clock lock owns the SM clock: retire the software cap first.
-        gpu_power_target_clear();
+    let was_governed = if clock_managed || request.power_limit_w.is_some() {
+        stop_power_governor()
+    } else {
+        false
+    };
+
+    if let Some(enabled) = request.persistence {
+        apply_nvidia_call(&index_str, "gpu/persistence", &["-pm", if enabled { "1" } else { "0" }], report);
     }
-    if let Some(limit) = request.power_limit_w {
-        apply_power_limit(index, limit, clock_managed, report);
+
+    let mut touched_clocks = false;
+    if request.reset_gpu_clocks == Some(true) && request.lock_gpu_clocks.is_none() {
+        let _ = fs::remove_file(gpu_clock_target_path());
+        if apply_nvidia_call(&index_str, "gpu/reset-gpu-clocks", &["-rgc"], report) {
+            touched_clocks = true;
+        }
     }
-    let index = index.to_string();
-    let mut call = |label: &str, arguments: &[&str]| {
-        let mut full = vec!["-i", index.as_str()];
-        full.extend_from_slice(arguments);
-        match nvidia(&full) {
+    if request.reset_memory_clocks == Some(true) && request.lock_memory_clocks.is_none() {
+        let _ = fs::remove_file(gpu_mem_clock_target_path());
+        apply_nvidia_call(&index_str, "gpu/reset-memory-clocks", &["-rmc"], report);
+    }
+    let mut apply_lock = |label: &str, flag: &str, pair: ClockPair, target_path: PathBuf| -> bool {
+        let norm = pair.normalized();
+        let window = format!("{},{}", norm.min, norm.max);
+        if apply_nvidia_call(&index_str, label, &[flag, &window], report) {
+            let _ = write_runtime_file(&target_path, &window);
+            return true;
+        }
+        false
+    };
+    if let Some(pair) = request.lock_gpu_clocks {
+        touched_clocks |= apply_lock("gpu/lock-gpu-clocks", "-lgc", pair, gpu_clock_target_path());
+    }
+    if let Some(pair) = request.lock_memory_clocks {
+        apply_lock(
+            "gpu/lock-memory-clocks",
+            "-lmc",
+            pair,
+            gpu_mem_clock_target_path(),
+        );
+    }
+
+    let mut used_sw_governor = false;
+    if let Some(watts) = request.power_limit_w {
+        let label = "gpu/power-limit";
+        match nvidia(&["-i", &index_str, "-pl", &watts.to_string()]) {
             Ok(output) => {
                 let lowered = output.to_lowercase();
-                if ["not supported", "not permitted", "insufficient permissions"]
-                    .iter()
-                    .any(|needle| lowered.contains(needle))
-                {
-                    let hint = if lowered.contains("power management limit is not supported") {
-                        "Laptop GPU power limit is firmware-managed; use GPU clock lock (-lgc) instead"
-                    } else {
-                        output.trim()
-                    };
-                    report.record(label, Err(hint.to_owned()));
+                if lowered.contains("not supported") || lowered.contains("not permitted") {
+                    let (min_w, max_w) = gpu_power_limits(&index_str);
+                    let clamped = watts.clamp(min_w.max(1.0), max_w.max(min_w.max(1.0)));
+                    match write_runtime_file(&gpu_power_target_path(), &format!("{clamped:.1}")) {
+                        Ok(()) => {
+                            used_sw_governor = true;
+                            let note = if clamped < max_w - 0.5 {
+                                format!("Firmware refuses the NVML power limit; regulating the SM clock to hold {clamped:.0} W")
+                            } else {
+                                format!("Recorded {clamped:.0} W ceiling (firmware max {max_w:.0} W; governor idle)")
+                            };
+                            report.record(label, Ok(note));
+                        }
+                        Err(err) => report.record(label, Err(err)),
+                    }
                 } else {
+                    gpu_power_release();
                     report.record(label, Ok(output));
                 }
             }
             Err(error) => report.record(label, Err(error)),
         }
-    };
-    if let Some(enabled) = request.persistence {
-        call("gpu/persistence", &["-pm", if enabled { "1" } else { "0" }]);
+    } else if clock_managed && gpu_power_target().is_some() {
+        used_sw_governor = true;
     }
-    if request.reset_gpu_clocks == Some(true) {
-        call("gpu/reset-gpu-clocks", &["-rgc"]);
-    }
-    if request.reset_memory_clocks == Some(true) {
-        call("gpu/reset-memory-clocks", &["-rmc"]);
-    }
-    if let Some(pair) = &request.lock_gpu_clocks {
-        call(
-            "gpu/lock-gpu-clocks",
-            &["-lgc", &format!("{},{}", pair.min, pair.max)],
-        );
-    }
-    if let Some(pair) = &request.lock_memory_clocks {
-        call(
-            "gpu/lock-memory-clocks",
-            &["-lmc", &format!("{},{}", pair.min, pair.max)],
-        );
+
+    if used_sw_governor {
+        if let Err(err) = sync_governor_or_restore_clocks(&index_str, was_governed, touched_clocks) {
+            report.record("gpu/power-limit", Err(err));
+        }
+    } else if was_governed && !touched_clocks {
+        restore_gpu_clock_window(&index_str);
     }
 }
 
@@ -1553,7 +1792,10 @@ pub fn delete_preset(id: &str) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{gpu_caps_for, next_clock_cap, run_tool, run_tool_timeout, GPU_CLOCK_FLOOR_MHZ};
+    use super::{
+        gpu_caps_for, next_clock_cap, read_clock_target, run_tool, run_tool_timeout,
+        write_runtime_file, ClockPair, GPU_CLOCK_FLOOR_MHZ,
+    };
     use crate::telemetry::GpuRuntime;
 
     #[test]
@@ -1575,21 +1817,51 @@ mod tests {
     }
 
     #[test]
-    fn cap_tracks_power() {
+    fn cap_tracks_power_and_clock_lock_window() {
         // At the ceiling with the target below it, the cap must come down.
-        let cap = next_clock_cap(3090, 170.0, 80.0, 175.0, 3090).unwrap();
+        let (floor, cap) = next_clock_cap(3090, 170.0, 80.0, 175.0, 3090, None).unwrap();
+        assert_eq!(floor, GPU_CLOCK_FLOOR_MHZ);
         assert!(cap < 3090, "cap {cap} should drop below the ceiling");
         assert!(cap >= GPU_CLOCK_FLOOR_MHZ);
         // Below target: more clock.
-        let up = next_clock_cap(1500, 50.0, 80.0, 175.0, 3090).unwrap();
+        let (_, up) = next_clock_cap(1500, 50.0, 80.0, 175.0, 3090, None).unwrap();
         assert!(up > 1500, "cap {up} should rise");
         assert!(up <= 3090);
-        // Full ceiling target releases the lock.
-        assert!(next_clock_cap(1500, 60.0, 175.0, 175.0, 3090).is_none());
+        // Full ceiling target releases an unlocked SM clock.
+        assert!(next_clock_cap(1500, 60.0, 175.0, 175.0, 3090, None).is_none());
+        // Full ceiling target preserves an explicit SM clock lock window.
+        let lock = Some(ClockPair { min: 2000, max: 2600 });
+        assert_eq!(
+            next_clock_cap(2200, 60.0, 175.0, 175.0, 3090, lock),
+            Some((2000, 2600))
+        );
+        // Locked window clamps governor floor & ceiling inside [pair.min, pair.max].
+        let (lfloor, lcap) = next_clock_cap(2600, 170.0, 80.0, 175.0, 3090, lock).unwrap();
+        assert_eq!(lfloor, 2000);
+        assert!(lcap >= 2000 && lcap < 2600, "locked cap {lcap} should stay inside [2000, 2600]");
         // Never below the floor.
         assert_eq!(
-            next_clock_cap(GPU_CLOCK_FLOOR_MHZ, 200.0, 1.0, 175.0, 3090),
-            Some(GPU_CLOCK_FLOOR_MHZ)
+            next_clock_cap(GPU_CLOCK_FLOOR_MHZ, 200.0, 1.0, 175.0, 3090, None),
+            Some((GPU_CLOCK_FLOOR_MHZ, GPU_CLOCK_FLOOR_MHZ))
         );
+    }
+
+    #[test]
+    fn runtime_clock_target_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("revo-ctrl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("gpu-clock.target");
+        write_runtime_file(&file, "2000,2600").unwrap();
+        assert_eq!(
+            read_clock_target(&file),
+            Some(ClockPair { min: 2000, max: 2600 })
+        );
+        write_runtime_file(&file, "2800,1900").unwrap();
+        assert_eq!(
+            read_clock_target(&file),
+            Some(ClockPair { min: 1900, max: 2800 })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

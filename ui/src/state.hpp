@@ -210,6 +210,7 @@ struct AppState {
     std::string cooler_rad_color = "#32D4FF";
 
     bool dirty_tuning_initialized = false;
+    bool tuning_busy = false;
 
     static void push_hist(std::deque<Sample>& q, int64_t now_ms, double val) {
         while (!q.empty() && now_ms - q.front().time_ms > 60000) q.pop_front();
@@ -281,6 +282,9 @@ struct AppState {
             gpu_live.lock_min_mhz = static_cast<int>(std::round(g["lock_gpu_min_mhz"].as_num(210)));
             gpu_live.lock_max_mhz = static_cast<int>(std::round(g["lock_gpu_max_mhz"].as_num(gpu_live.sm_max_mhz)));
             gpu_live.lock_core = !g["lock_gpu_min_mhz"].is_null() && !g["lock_gpu_max_mhz"].is_null();
+            gpu_live.mem_lock_mhz = g["lock_mem_max_mhz"].is_num()
+                ? static_cast<int>(std::round(g["lock_mem_max_mhz"].as_num(0)))
+                : 0;
             gpu_live.supported_mem = gpu_caps;
             gpu_live.temp_c = g["temperature_c"].opt_num();
             gpu_live.util = g["utilization"].opt_num();
@@ -308,12 +312,16 @@ struct AppState {
             gpu_draft = gpu_live;
             dirty_tuning_initialized = true;
         } else {
+            gpu_draft.power_min_w = gpu_live.power_min_w;
+            gpu_draft.power_max_w = gpu_live.power_max_w;
+            gpu_draft.sm_max_mhz = gpu_live.sm_max_mhz;
             gpu_draft.temp_c = gpu_live.temp_c;
             gpu_draft.util = gpu_live.util;
             gpu_draft.mem_used_mib = gpu_live.mem_used_mib;
             gpu_draft.mem_total_mib = gpu_live.mem_total_mib;
             gpu_draft.sm_clock_mhz = gpu_live.sm_clock_mhz;
             gpu_draft.mem_clock_mhz = gpu_live.mem_clock_mhz;
+            gpu_draft.power_draw_w = gpu_live.power_draw_w;
             gpu_draft.supported_mem = gpu_caps;
         }
     }

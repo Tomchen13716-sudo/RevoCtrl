@@ -101,7 +101,7 @@ void Widget::set_enabled(bool e) {
 
 bool Widget::is_effectively_enabled() const {
     for (const Widget* w = this; w; w = w->parent_) {
-        if (!w->enabled_) return false;
+        if (!w->enabled_ || !w->visible_) return false;
     }
     return true;
 }

@@ -719,6 +719,23 @@ static void handle_window_close(AppContext* ctx) {
     if (ctx->backend) ctx->backend->request_quit();
 }
 
+static std::string extract_tuning_error(const Json& report) {
+    if (!report.is_obj()) return "";
+    long long failed = report["failed"].as_int(0);
+    if (failed <= 0) return "";
+    for (const auto& item : report["results"].as_arr()) {
+        if (!item["ok"].as_bool(true)) {
+            if (item["error"].is_str() && !item["error"].as_str().empty()) {
+                return item["error"].as_str();
+            }
+            if (item["target"].is_str() && !item["target"].as_str().empty()) {
+                return std::string("Failed: ") + item["target"].as_str();
+            }
+        }
+    }
+    return "Some tuning targets failed";
+}
+
 static void setup_actions(AppContext* ctx) {
     AppActions& a = ctx->actions;
     ctx->ipc.set_reconnect_callback([ctx]() {
@@ -804,19 +821,33 @@ static void setup_actions(AppContext* ctx) {
     };
 
     a.apply_tuning = [ctx](bool only_changed) {
+        if (ctx->state.tuning_busy) return;
+        if (only_changed && ctx->state.pending_tuning_diffs().empty()) {
+            refresh_active_view(ctx);
+            return;
+        }
         Json cfg = ctx->state.build_tuning_config(only_changed);
+        ctx->state.tuning_busy = true;
+        refresh_active_view(ctx);
         ctx->ipc.call("tuning_apply", Json(JsonObject{{"config", std::move(cfg)}}),
             [ctx](bool ok, const Json& res, const std::string& err) {
                 if (ctx->closing) return;
+                ctx->state.tuning_busy = false;
                 if (!ok) {
                     show_toast(ctx, err, true);
+                    refresh_active_view(ctx);
                     return;
                 }
                 if (!res["tuning"].is_null()) {
                     ctx->state.tuning = res["tuning"];
                     ctx->state.sync_tuning_from_live(true);
                 }
-                show_toast(ctx, ctx->i18n.t("Applied"));
+                std::string apply_err = extract_tuning_error(res);
+                if (!apply_err.empty()) {
+                    show_toast(ctx, apply_err, true);
+                } else {
+                    show_toast(ctx, ctx->i18n.t("Applied"));
+                }
                 refresh_active_view(ctx);
             });
     };
@@ -900,18 +931,28 @@ static void setup_actions(AppContext* ctx) {
     };
 
     a.apply_preset = [ctx](const std::string& id) {
+        if (ctx->state.tuning_busy) return;
+        ctx->state.tuning_busy = true;
+        refresh_active_view(ctx);
         ctx->ipc.call("preset_apply", Json(JsonObject{{"id", id}}),
             [ctx](bool ok, const Json& res, const std::string& err) {
                 if (ctx->closing) return;
+                ctx->state.tuning_busy = false;
                 if (!ok) {
                     show_toast(ctx, err, true);
+                    refresh_active_view(ctx);
                     return;
                 }
                 if (!res["report"]["tuning"].is_null()) {
                     ctx->state.tuning = res["report"]["tuning"];
                     ctx->state.sync_tuning_from_live(true);
                 }
-                show_toast(ctx, res["preset"].as_str("Applied"));
+                std::string apply_err = extract_tuning_error(res["report"]);
+                if (!apply_err.empty()) {
+                    show_toast(ctx, apply_err, true);
+                } else {
+                    show_toast(ctx, res["preset"].as_str("Applied"));
+                }
                 refresh_active_view(ctx);
             });
     };
