@@ -728,11 +728,12 @@ void MonitorView::build() {
         if (id == "perf") refresh_performance();
     });
 
-    auto* sum_box = top_row->add<Box>(pal, Orientation::Horizontal, 14.0);
+    auto* sum_box = top_row->add<Box>(pal, Orientation::Horizontal, 11.0);
     sum_box->set_flex_grow(1.0);
     sum_box->set_cross_align(Align::Center);
     lbl_sum_cpu_ = sum_box->add<Label>(pal, "CPU: —", 11.5, true, true, false);
     lbl_sum_mem_ = sum_box->add<Label>(pal, "RAM: —", 11.5, true, true, false);
+    lbl_sum_gpu_ = sum_box->add<Label>(pal, "GPU: —", 11.5, true, true, false);
     lbl_sum_procs_ = sum_box->add<Label>(pal, "Procs: —", 11.5, false, true, true);
     lbl_sum_disk_ = sum_box->add<Label>(pal, "Disk: —", 11.5, false, true, true);
     lbl_sum_net_ = sum_box->add<Label>(pal, "Net: —", 11.5, false, true, true);
@@ -1107,8 +1108,18 @@ void MonitorView::tick() {
         push_hist(hist_mem_, live_.timestamp_ms, mem_pct);
 
         double gpu_u = 0.0;
-        if (state_ && state_->gpu_live.util) gpu_u = *state_->gpu_live.util;
-        else if (!live_.drm_gpus.empty() && live_.drm_gpus[0].busy_pct >= 0.0) gpu_u = live_.drm_gpus[0].busy_pct;
+        if (live_.nv_gpu.active && live_.nv_gpu.util_pct >= 0.0) {
+            gpu_u = live_.nv_gpu.util_pct;
+        } else if (state_ && state_->gpu_live.util) {
+            gpu_u = *state_->gpu_live.util;
+        } else {
+            for (const auto& g : live_.drm_gpus) {
+                if (g.busy_pct >= 0.0) {
+                    gpu_u = g.busy_pct;
+                    break;
+                }
+            }
+        }
         push_hist(hist_gpu_, live_.timestamp_ms, gpu_u);
 
         push_hist(hist_net_, live_.timestamp_ms, (live_.total_net_rx_bps + live_.total_net_tx_bps) / 1024.0);
@@ -1124,6 +1135,38 @@ void MonitorView::tick() {
                   SysMonitor::format_bytes(live_.mem_used_kib * 1024ULL).c_str(),
                   SysMonitor::format_bytes(live_.mem_total_kib * 1024ULL).c_str());
     lbl_sum_mem_->set_text(buf);
+
+    if (lbl_sum_gpu_) {
+        if (live_.nv_gpu.active && live_.nv_gpu.power_draw_w >= 0.0) {
+            if (live_.nv_gpu.util_pct >= 0.0) {
+                std::snprintf(buf, sizeof(buf), "GPU: %.0f%% · %.1f W", live_.nv_gpu.util_pct, live_.nv_gpu.power_draw_w);
+            } else {
+                std::snprintf(buf, sizeof(buf), "GPU: %.1f W", live_.nv_gpu.power_draw_w);
+            }
+            lbl_sum_gpu_->set_text(buf);
+        } else {
+            const DrmGpuInfo* drm_live = nullptr;
+            for (const auto& g : live_.drm_gpus) {
+                if (g.power_w >= 0.0 || g.busy_pct >= 0.0) {
+                    drm_live = &g;
+                    break;
+                }
+            }
+            if (drm_live && drm_live->power_w >= 0.0) {
+                if (drm_live->busy_pct >= 0.0) {
+                    std::snprintf(buf, sizeof(buf), "GPU: %.0f%% · %.1f W", drm_live->busy_pct, drm_live->power_w);
+                } else {
+                    std::snprintf(buf, sizeof(buf), "GPU: %.1f W", drm_live->power_w);
+                }
+                lbl_sum_gpu_->set_text(buf);
+            } else if (drm_live && drm_live->busy_pct >= 0.0) {
+                std::snprintf(buf, sizeof(buf), "GPU: %.0f%%", drm_live->busy_pct);
+                lbl_sum_gpu_->set_text(buf);
+            } else {
+                lbl_sum_gpu_->set_text(std::string("GPU: ") + i18n_->t("Suspended"));
+            }
+        }
+    }
 
     std::snprintf(buf, sizeof(buf), "%s: %zu (%d %s)",
                   i18n_->t("Procs"), live_.processes.size(), live_.total_threads, i18n_->t("threads"));
@@ -1578,30 +1621,112 @@ void MonitorView::refresh_performance() {
                   SysMonitor::format_bytes(live_.swap_total_kib * 1024ULL).c_str());
     lbl_mem_detail_->set_text(buf);
 
-    // GPU
+    // GPU — strictly read real-time power from kernel (NVML ioctl / DRM hwmon sysfs), never software target records
     if (state_) sw_gpu_poll_->set_active(state_->prefs["gpu_poll"].as_bool(false), false);
-    if (state_ && state_->gpu_live.available && state_->gpu_live.util) {
-        double u = *state_->gpu_live.util;
+    const DrmGpuInfo* active_drm = nullptr;
+    for (const auto& g : live_.drm_gpus) {
+        if (g.busy_pct >= 0.0 || g.power_w >= 0.0 || g.temp_c >= 0.0) {
+            active_drm = &g;
+            break;
+        }
+    }
+    if (!active_drm && !live_.drm_gpus.empty()) active_drm = &live_.drm_gpus[0];
+
+    if (live_.nv_gpu.active) {
+        double u = std::max(0.0, live_.nv_gpu.util_pct);
+        std::snprintf(buf, sizeof(buf), live_.nv_gpu.util_pct >= 0.0 ? "%.0f%%" : "ON", u);
+        ring_gpu_->set_value(u / 100.0, buf);
+
+        std::string val_line;
+        if (live_.nv_gpu.util_pct >= 0.0) {
+            std::snprintf(buf, sizeof(buf), "%.0f%%", live_.nv_gpu.util_pct);
+            val_line += buf;
+        }
+        if (live_.nv_gpu.temp_c >= 0.0) {
+            std::snprintf(buf, sizeof(buf), "%s%.0f°C", val_line.empty() ? "" : " · ", live_.nv_gpu.temp_c);
+            val_line += buf;
+        }
+        if (live_.nv_gpu.power_draw_w >= 0.0) {
+            std::snprintf(buf, sizeof(buf), "%s%.1f W", val_line.empty() ? "" : " · ", live_.nv_gpu.power_draw_w);
+            val_line += buf;
+        } else {
+            val_line += (val_line.empty() ? "— W" : " · — W");
+        }
+        lbl_gpu_val_->set_text(val_line);
+
+        std::string sub_line = !live_.nv_gpu.name.empty()
+                                   ? live_.nv_gpu.name
+                                   : (state_ && !state_->gpu_live.name.empty() ? state_->gpu_live.name : "NVIDIA GPU");
+        if (live_.nv_gpu.power_cap_w > 0.0) {
+            std::snprintf(buf, sizeof(buf), i18n_->zh ? " · 内核上限 %.0f W" : " · HW Cap %.0f W", live_.nv_gpu.power_cap_w);
+            sub_line += buf;
+        }
+        lbl_gpu_sub_->set_text(sub_line);
+
+        std::string det;
+        if (live_.nv_gpu.mem_used_mib >= 0.0 && live_.nv_gpu.mem_total_mib > 0.0) {
+            std::snprintf(buf, sizeof(buf), "VRAM %.0f / %.0f MiB", live_.nv_gpu.mem_used_mib, live_.nv_gpu.mem_total_mib);
+            det += buf;
+        }
+        if (live_.nv_gpu.sm_clock_mhz >= 0.0) {
+            std::snprintf(buf, sizeof(buf), "%sSM %.0f MHz", det.empty() ? "" : " · ", live_.nv_gpu.sm_clock_mhz);
+            det += buf;
+        }
+        if (live_.nv_gpu.mem_clock_mhz >= 0.0) {
+            std::snprintf(buf, sizeof(buf), "%sMem %.0f MHz", det.empty() ? "" : " · ", live_.nv_gpu.mem_clock_mhz);
+            det += buf;
+        }
+        lbl_gpu_detail_->set_text(det.empty() ? "—" : det);
+    } else if (state_ && state_->gpu_live.available &&
+               (state_->gpu_live.util || state_->gpu_live.power_draw_w || state_->gpu_live.temp_c)) {
+        double u = state_->gpu_live.util.value_or(0.0);
         std::snprintf(buf, sizeof(buf), "%.0f%%", u);
         ring_gpu_->set_value(u / 100.0, buf);
-        double tc = state_->gpu_live.temp_c.value_or(0.0);
-        double pw = state_->gpu_live.power_draw_w.value_or(0.0);
-        std::snprintf(buf, sizeof(buf), "%.0f%% · %.0f°C · %.0fW", u, tc, pw);
-        lbl_gpu_val_->set_text(buf);
+        std::string val_line;
+        std::snprintf(buf, sizeof(buf), "%.0f%%", u);
+        val_line += buf;
+        if (state_->gpu_live.temp_c) {
+            std::snprintf(buf, sizeof(buf), " · %.0f°C", *state_->gpu_live.temp_c);
+            val_line += buf;
+        }
+        if (state_->gpu_live.power_draw_w) {
+            std::snprintf(buf, sizeof(buf), " · %.1f W", *state_->gpu_live.power_draw_w);
+            val_line += buf;
+        } else {
+            val_line += " · — W";
+        }
+        lbl_gpu_val_->set_text(val_line);
         lbl_gpu_sub_->set_text(state_->gpu_live.name);
         if (state_->gpu_live.mem_used_mib && state_->gpu_live.mem_total_mib) {
             std::snprintf(buf, sizeof(buf), "VRAM %.0f / %.0f MiB · SM %.0f MHz",
                           *state_->gpu_live.mem_used_mib, *state_->gpu_live.mem_total_mib,
                           state_->gpu_live.sm_clock_mhz.value_or(0.0));
             lbl_gpu_detail_->set_text(buf);
+        } else {
+            lbl_gpu_detail_->set_text("—");
         }
-    } else if (!live_.drm_gpus.empty()) {
-        const auto& g = live_.drm_gpus[0];
+    } else if (active_drm) {
+        const auto& g = *active_drm;
         double u = std::max(0.0, g.busy_pct);
         std::snprintf(buf, sizeof(buf), g.busy_pct >= 0.0 ? "%.0f%%" : "—", u);
         ring_gpu_->set_value(u / 100.0, buf);
-        lbl_gpu_val_->set_text(g.vendor + " (" + g.driver + ")");
-        std::snprintf(buf, sizeof(buf), "%s · %s", g.card.c_str(), g.slot.c_str());
+
+        std::string val_line;
+        if (g.busy_pct >= 0.0) {
+            std::snprintf(buf, sizeof(buf), "%.0f%%", g.busy_pct);
+            val_line += buf;
+        }
+        if (g.temp_c >= 0.0) {
+            std::snprintf(buf, sizeof(buf), "%s%.0f°C", val_line.empty() ? "" : " · ", g.temp_c);
+            val_line += buf;
+        }
+        if (g.power_w >= 0.0) {
+            std::snprintf(buf, sizeof(buf), "%s%.1f W", val_line.empty() ? "" : " · ", g.power_w);
+            val_line += buf;
+        }
+        lbl_gpu_val_->set_text(val_line.empty() ? (g.vendor + " (" + g.driver + ")") : val_line);
+        std::snprintf(buf, sizeof(buf), "%s (%s) · %s · %s",
+                      g.vendor.c_str(), g.driver.c_str(), g.card.c_str(), g.slot.c_str());
         lbl_gpu_sub_->set_text(buf);
         if (g.vram_total_bytes > 0) {
             lbl_gpu_detail_->set_text("VRAM " + SysMonitor::format_bytes(g.vram_used_bytes) +
@@ -1769,17 +1894,47 @@ void MonitorView::ensure_hardware_scanned(bool force) {
     for (const auto& g : live_.drm_gpus) {
         std::string vstr = g.vendor + " [" + g.device_id + "] · " + g.driver;
         if (g.vram_total_bytes > 0) vstr += " · VRAM " + SysMonitor::format_bytes(g.vram_total_bytes);
+        if (g.temp_c >= 0.0) {
+            std::snprintf(buf, sizeof(buf), " · %.0f°C", g.temp_c);
+            vstr += buf;
+        }
+        if (g.power_w >= 0.0) {
+            std::snprintf(buf, sizeof(buf), " · %.1f W", g.power_w);
+            vstr += buf;
+        }
         add_detail_row(hw_gpu_box_, pal, g.card + " (" + g.slot + ")", vstr);
     }
     if (state_) {
         const auto& nv = state_->telemetry["nvidia_runtime"];
-        if (nv.is_obj()) {
-            add_detail_row(hw_gpu_box_, pal, "NVIDIA Runtime", nv["status"].as_str("—"));
+        std::string nv_rt = nv.is_str() ? nv.as_str() : (nv.is_obj() ? nv["status"].as_str() : "");
+        if (!nv_rt.empty()) {
+            add_detail_row(hw_gpu_box_, pal, "NVIDIA Runtime", nv_rt);
         }
-        if (state_->gpu_live.available) {
-            std::snprintf(buf, sizeof(buf), "%dW (Range %d–%dW)",
-                          state_->gpu_live.power_w, state_->gpu_live.power_min_w, state_->gpu_live.power_max_w);
-            add_detail_row(hw_gpu_box_, pal, state_->gpu_live.name, buf);
+        if (live_.nv_gpu.active || state_->gpu_live.available) {
+            std::string gname = !live_.nv_gpu.name.empty() ? live_.nv_gpu.name : state_->gpu_live.name;
+            double draw_w = live_.nv_gpu.active && live_.nv_gpu.power_draw_w >= 0.0
+                                ? live_.nv_gpu.power_draw_w
+                                : state_->gpu_live.power_draw_w.value_or(-1.0);
+            double cap_w = live_.nv_gpu.active && live_.nv_gpu.power_cap_w > 0.0
+                               ? live_.nv_gpu.power_cap_w
+                               : state_->gpu_live.enforced_power_limit_w.value_or(-1.0);
+            std::string pstr;
+            if (draw_w >= 0.0) {
+                std::snprintf(buf, sizeof(buf), "%.1f W", draw_w);
+                pstr += buf;
+            } else {
+                pstr += i18n_->t("Suspended");
+            }
+            if (cap_w > 0.0) {
+                std::snprintf(buf, sizeof(buf), " / HW %.0f W", cap_w);
+                pstr += buf;
+            }
+            if (state_->gpu_live.available) {
+                std::snprintf(buf, sizeof(buf), " (Range %d–%d W)",
+                              state_->gpu_live.power_min_w, state_->gpu_live.power_max_w);
+                pstr += buf;
+            }
+            add_detail_row(hw_gpu_box_, pal, gname.empty() ? "NVIDIA GPU" : gname, pstr);
         }
     }
 

@@ -370,22 +370,29 @@ static void ingest_telemetry(AppContext* ctx, const Json& tele, const Json& gpu_
             const auto& g = gpus[0];
             auto copy_live = [&](GpuDraft& dst) {
                 dst.available = true;
+                if (!g["name"].as_str().empty()) dst.name = g["name"].as_str();
                 if (auto v = g["temperature_c"].opt_num()) dst.temp_c = v;
                 if (auto v = g["utilization"].opt_num()) dst.util = v;
                 if (auto v = g["memory_used_mib"].opt_num()) dst.mem_used_mib = v;
                 if (auto v = g["memory_total_mib"].opt_num()) dst.mem_total_mib = v;
                 if (auto v = g["sm_clock_mhz"].opt_num()) dst.sm_clock_mhz = v;
                 if (auto v = g["mem_clock_mhz"].opt_num()) dst.mem_clock_mhz = v;
-                if (auto v = g["power_limit_w"].opt_num()) dst.power_draw_w = v;
+                if (auto v = g["power_draw_w"].opt_num()) dst.power_draw_w = v;
+                if (auto v = g["enforced_power_limit_w"].opt_num()) dst.enforced_power_limit_w = v;
             };
             copy_live(ctx->state.gpu_live);
             copy_live(ctx->state.gpu_draft);
         }
     } else if (tele["nvidia_runtime"].as_str() == "suspended") {
-        ctx->state.gpu_live.util.reset();
-        ctx->state.gpu_draft.util.reset();
-        ctx->state.gpu_live.temp_c.reset();
-        ctx->state.gpu_draft.temp_c.reset();
+        auto clear_live = [](GpuDraft& dst) {
+            dst.util.reset();
+            dst.temp_c.reset();
+            dst.power_draw_w.reset();
+            dst.sm_clock_mhz.reset();
+            dst.mem_clock_mhz.reset();
+        };
+        clear_live(ctx->state.gpu_live);
+        clear_live(ctx->state.gpu_draft);
     }
 
     if (ctx->state.gpu_live.util) {
@@ -838,11 +845,11 @@ static void setup_actions(AppContext* ctx) {
                     refresh_active_view(ctx);
                     return;
                 }
+                std::string apply_err = extract_tuning_error(res);
                 if (!res["tuning"].is_null()) {
                     ctx->state.tuning = res["tuning"];
-                    ctx->state.sync_tuning_from_live(true);
+                    ctx->state.sync_tuning_from_live(apply_err.empty());
                 }
-                std::string apply_err = extract_tuning_error(res);
                 if (!apply_err.empty()) {
                     show_toast(ctx, apply_err, true);
                 } else {
@@ -943,11 +950,11 @@ static void setup_actions(AppContext* ctx) {
                     refresh_active_view(ctx);
                     return;
                 }
+                std::string apply_err = extract_tuning_error(res["report"]);
                 if (!res["report"]["tuning"].is_null()) {
                     ctx->state.tuning = res["report"]["tuning"];
-                    ctx->state.sync_tuning_from_live(true);
+                    ctx->state.sync_tuning_from_live(apply_err.empty());
                 }
-                std::string apply_err = extract_tuning_error(res["report"]);
                 if (!apply_err.empty()) {
                     show_toast(ctx, apply_err, true);
                 } else {

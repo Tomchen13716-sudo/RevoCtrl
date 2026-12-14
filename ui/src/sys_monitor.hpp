@@ -88,6 +88,19 @@ struct DrmGpuInfo {
     uint64_t vram_total_bytes = 0;
 };
 
+struct NvidiaGpuLive {
+    bool active = false;
+    std::string name;
+    double util_pct = -1.0;
+    double temp_c = -1.0;
+    double power_draw_w = -1.0;
+    double power_cap_w = -1.0;
+    double sm_clock_mhz = -1.0;
+    double mem_clock_mhz = -1.0;
+    double mem_used_mib = -1.0;
+    double mem_total_mib = -1.0;
+};
+
 struct CpuHwInfo {
     std::string model;
     std::string vendor;
@@ -191,6 +204,7 @@ struct LiveSnapshot {
     double total_net_rx_bps = 0.0;
     double total_net_tx_bps = 0.0;
     std::vector<DrmGpuInfo> drm_gpus;
+    NvidiaGpuLive nv_gpu;
 };
 
 struct HardwareSnapshot {
@@ -205,6 +219,11 @@ struct HardwareSnapshot {
 
 class SysMonitor {
 public:
+    SysMonitor() = default;
+    ~SysMonitor();
+    SysMonitor(const SysMonitor&) = delete;
+    SysMonitor& operator=(const SysMonitor&) = delete;
+
     void set_prefer_zh(bool zh) {
         if (prefer_zh_ != zh) {
             prefer_zh_ = zh;
@@ -278,6 +297,16 @@ private:
     bool desktop_loaded_ = false;
     std::unordered_map<std::string, DesktopAppMeta> desktop_id_to_app_;
     std::unordered_map<std::string, DesktopAppMeta> exec_to_app_;
+
+    // Direct NVML kernel driver reader (dlopen libnvidia-ml.so.1; gated on active PCI runtime status)
+    void* nvml_lib_ = nullptr;
+    void* nvml_dev_ = nullptr;
+    bool nvml_tried_ = false;
+    bool nvml_ready_ = false;
+    std::string nv_pci_slot_;
+    bool nv_pci_scanned_ = false;
+    bool probe_nvidia_kernel_live(NvidiaGpuLive& out);
+    void close_nvml();
     void ensure_desktop_apps_loaded();
 };
 

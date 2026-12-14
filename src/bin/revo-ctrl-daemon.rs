@@ -757,7 +757,7 @@ impl Daemon {
                 let tuning_interval = Duration::from_millis(poll_ms.max(6000));
                 if tuning_poll && last_tuning_at.elapsed() >= tuning_interval {
                     last_tuning_at = Instant::now();
-                    let t = tuning::status();
+                    let t = d.read_tuning_with_caps();
                     let mut st = d.state.lock().unwrap();
                     st.last_tuning = t.clone();
                     st.broadcast("tuning", &t);
@@ -1151,7 +1151,7 @@ impl Daemon {
                     self.state.lock().unwrap().smu_last = Some(smu.clone());
                 }
             }
-            let updated = tuning::status();
+            let updated = self.read_tuning_with_caps();
             let mut st = self.state.lock().unwrap();
             st.last_tuning = updated.clone();
             st.broadcast("tuning", &updated);
@@ -1394,27 +1394,39 @@ impl Daemon {
         cv.notify_all();
     }
 
+    fn ensure_gpu_caps(&self) -> Vec<u64> {
+        if let Some(existing) = self.state.lock().unwrap().gpu_caps.clone() {
+            return existing;
+        }
+        let fetched: Vec<u64> = tuning::gpu_caps()
+            .ok()
+            .and_then(|v| v["supported_mem_clocks"].as_array().cloned())
+            .map(|arr| arr.into_iter().filter_map(|x| x.as_u64()).collect())
+            .unwrap_or_default();
+        if !fetched.is_empty() {
+            self.state.lock().unwrap().gpu_caps = Some(fetched.clone());
+        }
+        fetched
+    }
+
+    fn read_tuning_with_caps(&self) -> Value {
+        let mut tun = tuning::status();
+        let caps = self.ensure_gpu_caps();
+        if !caps.is_empty() {
+            if let Some(row) = tun["gpu"]["gpus"].as_array_mut().and_then(|g| g.first_mut()) {
+                row["supported_mem_clocks"] = json!(caps);
+            }
+        }
+        tun
+    }
+
     fn full_snapshot(self: &Arc<Self>) -> Value {
         let sys = {
             let _guard = self.system_lock.lock().unwrap();
             system::run(system::Request::Read).unwrap_or_else(|e| json!({"error": e}))
         };
-        let tun = tuning::status();
-        let caps = {
-            let existing = self.state.lock().unwrap().gpu_caps.clone();
-            match existing {
-                Some(c) => c,
-                None => {
-                    let fetched: Vec<u64> = tuning::gpu_caps()
-                        .ok()
-                        .and_then(|v| v["supported_mem_clocks"].as_array().cloned())
-                        .map(|arr| arr.into_iter().filter_map(|x| x.as_u64()).collect())
-                        .unwrap_or_default();
-                    self.state.lock().unwrap().gpu_caps = Some(fetched.clone());
-                    fetched
-                }
-            }
-        };
+        let tun = self.read_tuning_with_caps();
+        let caps = self.ensure_gpu_caps();
         let presets = tuning::presets();
         let mut st = self.state.lock().unwrap();
         st.last_system = sys.clone();
@@ -1521,7 +1533,7 @@ impl Daemon {
                 }
             }
             "tuning_read" => {
-                let t = tuning::status();
+                let t = self.read_tuning_with_caps();
                 self.state.lock().unwrap().last_tuning = t.clone();
                 (t, false)
             }

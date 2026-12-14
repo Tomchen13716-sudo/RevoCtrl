@@ -97,6 +97,7 @@ private:
     SegmentedBar* sub_tabs_ = nullptr;
     Label* lbl_sum_cpu_ = nullptr;
     Label* lbl_sum_mem_ = nullptr;
+    Label* lbl_sum_gpu_ = nullptr;
     Label* lbl_sum_procs_ = nullptr;
     Label* lbl_sum_net_ = nullptr;
     Label* lbl_sum_disk_ = nullptr;

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
 #include <map>
@@ -1451,9 +1452,121 @@ LiveSnapshot SysMonitor::tick_live() {
         }
     }
 
+    // 8b. Direct NVIDIA kernel driver live telemetry (NVML ioctl, never wakes suspended dGPU)
+    if (probe_nvidia_kernel_live(snap.nv_gpu)) {
+        for (auto& gi : snap.drm_gpus) {
+            if (gi.driver == "nvidia") {
+                if (gi.busy_pct < 0.0 && snap.nv_gpu.util_pct >= 0.0) gi.busy_pct = snap.nv_gpu.util_pct;
+                if (gi.temp_c < 0.0 && snap.nv_gpu.temp_c >= 0.0) gi.temp_c = snap.nv_gpu.temp_c;
+                if (gi.power_w < 0.0 && snap.nv_gpu.power_draw_w >= 0.0) gi.power_w = snap.nv_gpu.power_draw_w;
+                if (gi.vram_used_bytes == 0 && snap.nv_gpu.mem_used_mib >= 0.0) {
+                    gi.vram_used_bytes = static_cast<uint64_t>(snap.nv_gpu.mem_used_mib * 1024.0 * 1024.0);
+                }
+                if (gi.vram_total_bytes == 0 && snap.nv_gpu.mem_total_mib > 0.0) {
+                    gi.vram_total_bytes = static_cast<uint64_t>(snap.nv_gpu.mem_total_mib * 1024.0 * 1024.0);
+                }
+            }
+        }
+    }
+
     prev_tick_ms_ = now_ms;
     prev_uptime_sec_ = cur_uptime_sec;
     return snap;
+}
+
+SysMonitor::~SysMonitor() {
+    close_nvml();
+}
+
+void SysMonitor::close_nvml() {
+    if (nvml_lib_) {
+        if (nvml_ready_) {
+            using ShutdownFn = int (*)();
+            auto fn = reinterpret_cast<ShutdownFn>(::dlsym(nvml_lib_, "nvmlShutdown"));
+            if (fn) fn();
+        }
+        ::dlclose(nvml_lib_);
+        nvml_lib_ = nullptr;
+    }
+    nvml_dev_ = nullptr;
+    nvml_ready_ = false;
+}
+
+bool SysMonitor::probe_nvidia_kernel_live(NvidiaGpuLive& out) {
+    out = NvidiaGpuLive{};
+    if (!nv_pci_scanned_) {
+        nv_pci_scanned_ = true;
+        for (const auto& slot : list_dir("/sys/bus/pci/devices")) {
+            std::string pdir = "/sys/bus/pci/devices/" + slot;
+            if (read_str(pdir + "/vendor") == "0x10de" &&
+                read_str(pdir + "/class").rfind("0x03", 0) == 0) {
+                nv_pci_slot_ = slot;
+                break;
+            }
+        }
+    }
+    if (nv_pci_slot_.empty()) return false;
+    // Never touch NVML when the dGPU is D3-suspended; release any open NVML handle on suspend.
+    if (read_str("/sys/bus/pci/devices/" + nv_pci_slot_ + "/power/runtime_status") != "active") {
+        if (nvml_lib_) {
+            close_nvml();
+            nvml_tried_ = false;
+        }
+        return false;
+    }
+
+    if (!nvml_tried_) {
+        nvml_tried_ = true;
+        nvml_lib_ = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (nvml_lib_) {
+            using InitFn = int (*)();
+            using HandleFn = int (*)(unsigned int, void**);
+            auto init_fn = reinterpret_cast<InitFn>(::dlsym(nvml_lib_, "nvmlInit_v2"));
+            auto handle_fn = reinterpret_cast<HandleFn>(::dlsym(nvml_lib_, "nvmlDeviceGetHandleByIndex_v2"));
+            if (init_fn && handle_fn && init_fn() == 0) {
+                nvml_ready_ = true;
+                if (handle_fn(0, &nvml_dev_) != 0) nvml_dev_ = nullptr;
+            }
+        }
+    }
+    if (!nvml_ready_ || !nvml_dev_) return false;
+
+    using NameFn = int (*)(void*, char*, unsigned int);
+    using UintFn = int (*)(void*, unsigned int*);
+    using TempFn = int (*)(void*, unsigned int, unsigned int*);
+    using ClockFn = int (*)(void*, unsigned int, unsigned int*);
+    struct NvmlUtil { unsigned int gpu; unsigned int memory; };
+    using UtilFn = int (*)(void*, NvmlUtil*);
+    struct NvmlMem { unsigned long long total; unsigned long long free; unsigned long long used; };
+    using MemFn = int (*)(void*, NvmlMem*);
+
+    auto fn_name = reinterpret_cast<NameFn>(::dlsym(nvml_lib_, "nvmlDeviceGetName"));
+    auto fn_pwr = reinterpret_cast<UintFn>(::dlsym(nvml_lib_, "nvmlDeviceGetPowerUsage"));
+    auto fn_cap = reinterpret_cast<UintFn>(::dlsym(nvml_lib_, "nvmlDeviceGetEnforcedPowerLimit"));
+    auto fn_temp = reinterpret_cast<TempFn>(::dlsym(nvml_lib_, "nvmlDeviceGetTemperature"));
+    auto fn_util = reinterpret_cast<UtilFn>(::dlsym(nvml_lib_, "nvmlDeviceGetUtilizationRates"));
+    auto fn_mem = reinterpret_cast<MemFn>(::dlsym(nvml_lib_, "nvmlDeviceGetMemoryInfo"));
+    auto fn_clk = reinterpret_cast<ClockFn>(::dlsym(nvml_lib_, "nvmlDeviceGetClockInfo"));
+
+    out.active = true;
+    char name_buf[96] = {};
+    if (fn_name && fn_name(nvml_dev_, name_buf, sizeof(name_buf)) == 0) {
+        out.name = name_buf;
+    }
+    unsigned int val = 0;
+    if (fn_pwr && fn_pwr(nvml_dev_, &val) == 0) out.power_draw_w = static_cast<double>(val) / 1000.0;
+    if (fn_cap && fn_cap(nvml_dev_, &val) == 0) out.power_cap_w = static_cast<double>(val) / 1000.0;
+    if (fn_temp && fn_temp(nvml_dev_, 0, &val) == 0) out.temp_c = static_cast<double>(val);
+    NvmlUtil u{};
+    if (fn_util && fn_util(nvml_dev_, &u) == 0) out.util_pct = static_cast<double>(u.gpu);
+    NvmlMem m{};
+    if (fn_mem && fn_mem(nvml_dev_, &m) == 0) {
+        out.mem_used_mib = static_cast<double>(m.used) / (1024.0 * 1024.0);
+        out.mem_total_mib = static_cast<double>(m.total) / (1024.0 * 1024.0);
+    }
+    if (fn_clk && fn_clk(nvml_dev_, 1, &val) == 0) out.sm_clock_mhz = static_cast<double>(val);
+    if (fn_clk && fn_clk(nvml_dev_, 2, &val) == 0) out.mem_clock_mhz = static_cast<double>(val);
+    return true;
 }
 
 HardwareSnapshot SysMonitor::scan_hardware() {

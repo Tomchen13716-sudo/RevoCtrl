@@ -943,6 +943,15 @@ void FullView::build() {
         // Card 3A: NVIDIA RTX GPU
         auto* gpu_card = col2->add<Card>(pal, i18n_->t("NVIDIA RTX GPU"));
         pill_gpu_tun_ = gpu_card->header_right()->add<Pill>(pal, "—", PillKind::Muted);
+        btn_gpu_apply_ = gpu_card->header_right()->add<Button>(pal, i18n_->t("Apply"), ButtonVariant::Primary);
+        btn_gpu_apply_->set_visible(false);
+        btn_gpu_apply_->set_on_click([this]() {
+            if (act_.apply_tuning) act_.apply_tuning(true);
+        });
+
+        lbl_gpu_live_info_ = gpu_card->body()->add<Label>(pal, "", 11.0, false, true, true);
+        lbl_gpu_live_info_->set_ellipsize(true);
+        lbl_gpu_live_info_->set_visible(false);
 
         slider_gpu_pl_ = gpu_card->body()->add<CapsuleSlider>(pal, i18n_->t("Power Limit"), 5.0, 175.0, 1.0, CapsuleTone::Amber);
         slider_gpu_pl_->set_on_change([this](double v) {
@@ -975,11 +984,12 @@ void FullView::build() {
         sw_gpu_lock_->set_on_toggle([this](bool on) {
             if (syncing_) return;
             state_->gpu_draft.lock_core = on;
+            if (on && gpu_adv_exp_) gpu_adv_exp_->set_expanded(true, false);
             refresh();
             refresh_diff_bar();
         });
 
-        auto* gpu_adv_exp = gpu_card->body()->add<Expander>(pal, i18n_->t("Core Range & Memory Clock Lock"), false);
+        gpu_adv_exp_ = gpu_card->body()->add<Expander>(pal, i18n_->t("Core Range & Memory Clock Lock"), true);
         auto gpu_adv_owned = std::make_unique<Box>(pal, Orientation::Vertical, 6.0, Insets(0.0, 4.0, 0.0, 0.0));
         auto* gpu_adv_box = gpu_adv_owned.get();
 
@@ -990,15 +1000,17 @@ void FullView::build() {
             std::snprintf(buf, sizeof(buf), "%d MHz", m);
             slider_gpu_cmin_->set_value_text(buf);
             if (syncing_) return;
+            state_->gpu_draft.lock_core = true;
             state_->gpu_draft.lock_min_mhz = m;
+            bool prev = syncing_;
+            syncing_ = true;
+            sw_gpu_lock_->set_active(true, false);
             if (state_->gpu_draft.lock_max_mhz < m) {
                 state_->gpu_draft.lock_max_mhz = m;
-                bool prev = syncing_;
-                syncing_ = true;
                 slider_gpu_cmax_->set_value(m, false);
                 slider_gpu_cmax_->set_value_text(buf);
-                syncing_ = prev;
             }
+            syncing_ = prev;
             refresh_diff_bar();
         });
 
@@ -1009,15 +1021,17 @@ void FullView::build() {
             std::snprintf(buf, sizeof(buf), "%d MHz", m);
             slider_gpu_cmax_->set_value_text(buf);
             if (syncing_) return;
+            state_->gpu_draft.lock_core = true;
             state_->gpu_draft.lock_max_mhz = m;
+            bool prev = syncing_;
+            syncing_ = true;
+            sw_gpu_lock_->set_active(true, false);
             if (state_->gpu_draft.lock_min_mhz > m) {
                 state_->gpu_draft.lock_min_mhz = m;
-                bool prev = syncing_;
-                syncing_ = true;
                 slider_gpu_cmin_->set_value(m, false);
                 slider_gpu_cmin_->set_value_text(buf);
-                syncing_ = prev;
             }
+            syncing_ = prev;
             refresh_diff_bar();
         });
 
@@ -1029,11 +1043,13 @@ void FullView::build() {
         auto* btn_reset_gpu = gpu_adv_box->add<Button>(pal, i18n_->t("Reset Clocks"), ButtonVariant::Default);
         btn_reset_gpu->set_on_click([this]() {
             state_->gpu_draft.lock_core = false;
+            state_->gpu_draft.lock_min_mhz = 210;
+            state_->gpu_draft.lock_max_mhz = state_->gpu_draft.sm_max_mhz;
             state_->gpu_draft.mem_lock_mhz = 0;
             refresh();
             refresh_diff_bar();
         });
-        gpu_adv_exp->set_content(std::move(gpu_adv_owned));
+        gpu_adv_exp_->set_content(std::move(gpu_adv_owned));
 
         // Card 3B: Display & Input
         auto* dcard = col2->add<Card>(pal, i18n_->t("Display & Input"));
@@ -1277,6 +1293,12 @@ void FullView::refresh_diff_bar() {
     if (btn_diff_apply_) {
         btn_diff_apply_->set_enabled(!busy && !diffs.empty());
         btn_diff_apply_->set_label(i18n_->t(busy ? "Applying..." : "Apply Tuning (Root)"));
+    }
+    if (btn_gpu_apply_) {
+        bool gpu_dirty = state_->has_pending_gpu_diffs();
+        btn_gpu_apply_->set_visible(gpu_dirty || busy);
+        btn_gpu_apply_->set_enabled(!busy && gpu_dirty);
+        btn_gpu_apply_->set_label(i18n_->t(busy ? "Applying..." : "Apply"));
     }
 }
 
@@ -1613,8 +1635,13 @@ void FullView::refresh() {
         std::snprintf(buf, sizeof(buf), "%.0f°", *state_->gpu_draft.temp_c);
         double u = state_->gpu_draft.util.value_or(0.0) / 100.0;
         ring_gpu_->set_value(std::max(0.08, u > 0 ? u : (*state_->gpu_draft.temp_c / 95.0)), buf, "#FF9F0A");
-        std::snprintf(buf, sizeof(buf), "%.0f °C · %.0f%%", *state_->gpu_draft.temp_c,
-                      state_->gpu_draft.util.value_or(0));
+        if (state_->gpu_draft.power_draw_w) {
+            std::snprintf(buf, sizeof(buf), "%.0f °C · %.0f%% · %.1f W", *state_->gpu_draft.temp_c,
+                          state_->gpu_draft.util.value_or(0), *state_->gpu_draft.power_draw_w);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.0f °C · %.0f%%", *state_->gpu_draft.temp_c,
+                          state_->gpu_draft.util.value_or(0));
+        }
     } else {
         ring_gpu_->set_value(gpu_rt == "active" ? 0.3 : 0.0,
                              gpu_rt == "active" ? "ON" : "OFF",
@@ -1749,9 +1776,37 @@ void FullView::refresh() {
 
     // GPU Tuning
     const auto& gd = state_->gpu_draft;
-    pill_gpu_tun_->set_pill(gd.available ? gd.name : "Unavailable",
+    pill_gpu_tun_->set_pill(gd.available ? gd.name : i18n_->t("Unavailable"),
                             gd.available ? PillKind::Good : PillKind::Warn);
+    slider_gpu_pl_->set_enabled(gd.available);
+    sw_gpu_persist_->set_enabled(gd.available);
+    sw_gpu_lock_->set_enabled(gd.available);
+    slider_gpu_cmin_->set_enabled(gd.available);
+    slider_gpu_cmax_->set_enabled(gd.available);
+    if (seg_gpu_mem_.box) seg_gpu_mem_.box->set_enabled(gd.available);
     if (gd.available) {
+        if (lbl_gpu_live_info_) {
+            std::string info;
+            if (gd.power_draw_w) {
+                std::snprintf(buf, sizeof(buf), i18n_->zh ? "内核实时 %.1f W" : "Live %.1f W", *gd.power_draw_w);
+                info += buf;
+            }
+            if (gd.enforced_power_limit_w) {
+                std::snprintf(buf, sizeof(buf), i18n_->zh ? "%s硬件上限 %.0f W" : "%sHW Cap %.0f W",
+                              info.empty() ? "" : " / ", *gd.enforced_power_limit_w);
+                info += buf;
+            }
+            if (gd.sm_clock_mhz) {
+                std::snprintf(buf, sizeof(buf), "%sSM %.0f MHz", info.empty() ? "" : " · ", *gd.sm_clock_mhz);
+                info += buf;
+            }
+            if (gd.mem_clock_mhz) {
+                std::snprintf(buf, sizeof(buf), "%sMem %.0f MHz", info.empty() ? "" : " · ", *gd.mem_clock_mhz);
+                info += buf;
+            }
+            lbl_gpu_live_info_->set_text(info);
+            lbl_gpu_live_info_->set_visible(!info.empty());
+        }
         slider_gpu_pl_->set_range(gd.power_min_w, gd.power_max_w, 1.0);
         if (!slider_gpu_pl_->is_dragging()) {
             slider_gpu_pl_->set_value(gd.power_w, false);
@@ -1760,8 +1815,6 @@ void FullView::refresh() {
         }
         sw_gpu_persist_->set_active(gd.persistence, false);
         sw_gpu_lock_->set_active(gd.lock_core, false);
-        slider_gpu_cmin_->set_enabled(gd.lock_core);
-        slider_gpu_cmax_->set_enabled(gd.lock_core);
         slider_gpu_cmin_->set_range(210.0, gd.sm_max_mhz, 15.0);
         slider_gpu_cmax_->set_range(210.0, gd.sm_max_mhz, 15.0);
         if (!slider_gpu_cmin_->is_dragging()) {
@@ -1775,14 +1828,18 @@ void FullView::refresh() {
             slider_gpu_cmax_->set_value_text(buf);
         }
 
-        std::vector<std::pair<std::string, std::string>> mem_opts = {{"0", "Auto"}};
+        std::vector<std::pair<std::string, std::string>> mem_opts = {{"0", i18n_->t("Auto")}};
         for (int c : gd.supported_mem) mem_opts.emplace_back(std::to_string(c), std::to_string(c));
         sync_chip_group(seg_gpu_mem_, mem_opts, std::to_string(gd.mem_lock_mhz), [this](const std::string& sid) {
             state_->gpu_draft.mem_lock_mhz = std::atoi(sid.c_str());
             refresh_diff_bar();
             refresh();
         });
-        lbl_gpu_mem_note_->set_text(gd.supported_mem.empty() ? "Memory clock caps unavailable from driver" : "");
+        lbl_gpu_mem_note_->set_text(gd.supported_mem.empty()
+                                        ? (i18n_->zh ? "驱动暂未返回可用显存频率档位" : "Memory clock caps unavailable from driver")
+                                        : "");
+    } else if (lbl_gpu_live_info_) {
+        lbl_gpu_live_info_->set_visible(false);
     }
 
     refresh_diff_bar();

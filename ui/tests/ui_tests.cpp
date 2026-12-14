@@ -153,6 +153,21 @@ void test_state() {
     })");
     st.sync_tuning_from_live(true);
     CHECK(st.pending_tuning_diffs().empty());
+    // Software power_limit_w MUST NEVER populate real-time power_draw_w
+    CHECK(!st.gpu_live.power_draw_w.has_value());
+    CHECK(!st.gpu_draft.power_draw_w.has_value());
+
+    st.tuning["gpu"]["gpus"].mut_arr()[0]["power_draw_w"] = 28.5;
+    st.tuning["gpu"]["gpus"].mut_arr()[0]["enforced_power_limit_w"] = 95.0;
+    st.tuning["gpu"]["gpus"].mut_arr()[0]["supported_mem_clocks"] = rc::Json::parse("[9001, 5000, 810, 405]");
+    st.sync_tuning_from_live(false);
+    CHECK(st.gpu_live.power_draw_w.has_value() && std::abs(*st.gpu_live.power_draw_w - 28.5) < 1e-6);
+    CHECK(st.gpu_draft.power_draw_w.has_value() && std::abs(*st.gpu_draft.power_draw_w - 28.5) < 1e-6);
+    CHECK(st.gpu_live.enforced_power_limit_w.has_value() && std::abs(*st.gpu_live.enforced_power_limit_w - 95.0) < 1e-6);
+    CHECK(st.gpu_draft.supported_mem.size() == 4 && st.gpu_draft.supported_mem[3] == 405);
+    st.gpu_caps = {5000, 810};
+    st.tuning["gpu"]["gpus"].mut_arr()[0]["supported_mem_clocks"] = rc::Json::array();
+    st.sync_tuning_from_live(true);
 
     st.cpu_draft[0].governor = "performance";
     st.cpu_draft[0].max_mhz = 4800;
@@ -706,12 +721,143 @@ void test_pbo_multi_select_and_ccd_workflow() {
     for (int c = 8; c < 16; ++c) CHECK(st.pbo_draft.per_core_co[c] == 0);
 }
 
+void test_gpu_power_and_clock_apply_workflow() {
+    rc::AppState st;
+    st.tuning = rc::Json::parse(R"({
+        "amdPstate": "active",
+        "cpu": {"policies": []},
+        "gpu": {
+            "gpus": [{
+                "index": 0,
+                "name": "NVIDIA GeForce RTX 5090 Laptop GPU",
+                "power_min_w": 5,
+                "power_max_w": 175,
+                "power_default_w": 95,
+                "power_draw_w": 27.4,
+                "enforced_power_limit_w": 95.0,
+                "persistence": "Disabled",
+                "sm_max_mhz": 3090,
+                "supported_mem_clocks": [9001, 5000, 810, 405]
+            }]
+        }
+    })");
+    st.sync_tuning_from_live(true);
+    CHECK(!st.gpu_draft.lock_core);
+    CHECK(st.gpu_draft.power_w == 95);
+
+    rc::I18n i18n;
+    i18n.set_preference("en");
+    rc::ThemeEngine theme;
+    theme.apply("dark", "#0A84FF");
+
+    int apply_calls = 0;
+    rc::Json applied_cfg;
+    rc::AppActions act;
+    act.apply_tuning = [&](bool only_changed) {
+        ++apply_calls;
+        applied_cfg = st.build_tuning_config(only_changed);
+    };
+
+    rc::FullView fv(&st, &i18n, &theme, act);
+    rc::WindowRoot root(theme.palette_ptr());
+    root.set_content(fv.take_widget());
+    root.handle_resize(1280, 1400, 1.0);
+    fv.refresh();
+    root.relayout_now();
+
+    auto find_card = [](auto& self, rc::Widget* w, const std::string& title) -> rc::Card* {
+        if (!w) return nullptr;
+        if (auto* c = dynamic_cast<rc::Card*>(w)) {
+            if (c->title_label() && c->title_label()->text() == title) return c;
+        }
+        for (const auto& ch : w->children()) {
+            if (auto* hit = self(self, ch.get(), title)) return hit;
+        }
+        return nullptr;
+    };
+    auto collect_sliders = [](auto& self, rc::Widget* w, std::vector<rc::CapsuleSlider*>& out) -> void {
+        if (!w || !w->visible()) return;
+        if (auto* s = dynamic_cast<rc::CapsuleSlider*>(w)) out.push_back(s);
+        for (const auto& ch : w->children()) self(self, ch.get(), out);
+    };
+    auto find_btn = [](auto& self, rc::Widget* w, const std::string& lbl) -> rc::Button* {
+        if (!w || !w->visible()) return nullptr;
+        if (auto* b = dynamic_cast<rc::Button*>(w)) {
+            if (b->label() == lbl) return b;
+        }
+        for (const auto& ch : w->children()) {
+            if (auto* hit = self(self, ch.get(), lbl)) return hit;
+        }
+        return nullptr;
+    };
+
+    auto* gpu_card = find_card(find_card, fv.widget(), "NVIDIA RTX GPU");
+    CHECK(gpu_card != nullptr);
+    std::vector<rc::CapsuleSlider*> sliders;
+    collect_sliders(collect_sliders, gpu_card, sliders);
+    // Power Limit, Min Clock, Max Clock must all be visible & enabled even when lock_core is initially false
+    CHECK(sliders.size() == 3);
+    if (sliders.size() != 3) return;
+    CHECK(sliders[0]->is_effectively_enabled());
+    CHECK(sliders[1]->is_effectively_enabled());
+    CHECK(sliders[2]->is_effectively_enabled());
+
+    // Drag Power Limit slider to ~40% of width
+    {
+        auto b = sliders[0]->bounds();
+        double tx = b.x + b.w * 0.4;
+        double ty = b.y + b.h * 0.75;
+        root.handle_pointer_button(tx, ty, rc::MouseLeft, true, 1);
+        root.handle_pointer_button(tx, ty, rc::MouseLeft, false, 2);
+    }
+    CHECK(st.gpu_draft.power_w != 95);
+
+    // Drag Max Clock slider -> must auto-enable lock_core and stage GPU Clock diff
+    {
+        auto b = sliders[2]->bounds();
+        double tx = b.x + b.w * 0.6;
+        double ty = b.y + b.h * 0.75;
+        root.handle_pointer_button(tx, ty, rc::MouseLeft, true, 3);
+        root.handle_pointer_button(tx, ty, rc::MouseLeft, false, 4);
+    }
+    CHECK(st.gpu_draft.lock_core);
+    CHECK(st.gpu_draft.lock_max_mhz < 3090);
+
+    // Click memory clock chip "5000"
+    auto* chip_5000 = find_btn(find_btn, gpu_card, "5000");
+    CHECK(chip_5000 != nullptr && chip_5000->is_effectively_enabled());
+    if (chip_5000) {
+        auto b = chip_5000->bounds();
+        root.handle_pointer_button(b.x + b.w * 0.5, b.y + b.h * 0.5, rc::MouseLeft, true, 5);
+        root.handle_pointer_button(b.x + b.w * 0.5, b.y + b.h * 0.5, rc::MouseLeft, false, 6);
+        root.relayout_now();
+    }
+    CHECK(st.gpu_draft.mem_lock_mhz == 5000);
+    CHECK(st.has_pending_gpu_diffs());
+
+    // GPU card header Apply button must now be visible and enabled, and trigger apply_tuning(true)
+    auto* btn_gpu_apply = find_btn(find_btn, gpu_card, "Apply");
+    CHECK(btn_gpu_apply != nullptr && btn_gpu_apply->is_effectively_enabled());
+    if (btn_gpu_apply) {
+        auto b = btn_gpu_apply->bounds();
+        root.handle_pointer_button(b.x + b.w * 0.5, b.y + b.h * 0.5, rc::MouseLeft, true, 7);
+        root.handle_pointer_button(b.x + b.w * 0.5, b.y + b.h * 0.5, rc::MouseLeft, false, 8);
+    }
+    CHECK(apply_calls == 1);
+    CHECK(applied_cfg["gpu"]["powerLimitW"].as_int() == st.gpu_draft.power_w);
+    CHECK(applied_cfg["gpu"]["lockGpuClocks"]["max"].as_int() == st.gpu_draft.lock_max_mhz);
+    CHECK(applied_cfg["gpu"]["lockMemoryClocks"]["max"].as_int() == 5000);
+}
+
 void test_sys_monitor_and_monitor_view() {
     rc::SysMonitor mon;
     auto live = mon.tick_live();
     CHECK(live.mem_total_kib > 0);
     CHECK(!live.processes.empty());
     CHECK(!live.cores.empty());
+    if (live.nv_gpu.active) {
+        CHECK(live.nv_gpu.power_draw_w > 0.0 && live.nv_gpu.power_draw_w < 500.0);
+    }
 
     std::string err;
     CHECK(!rc::SysMonitor::signal_process(1, 0, err));
@@ -901,6 +1047,7 @@ int main() {
     test_ui_layout_hittest_and_scroll_guard();
     test_ipc_socket_path_env();
     test_pbo_multi_select_and_ccd_workflow();
+    test_gpu_power_and_clock_apply_workflow();
     test_sys_monitor_and_monitor_view();
 
     if (g_failures > 0) {

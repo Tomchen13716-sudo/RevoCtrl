@@ -114,6 +114,7 @@ target_link_libraries(revo-ctrl-ui PRIVATE
     PkgConfig::FONTCONFIG
     PkgConfig::X11
     $<$<BOOL:${RSVG_FOUND}>:PkgConfig::RSVG>
+    ${CMAKE_DL_LIBS}
     pthread
 )
 
@@ -150,6 +151,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui_tests.cpp")
         PkgConfig::HARFBUZZ
         PkgConfig::FONTCONFIG
         $<$<BOOL:${RSVG_FOUND}>:PkgConfig::RSVG>
+        ${CMAKE_DL_LIBS}
         pthread
     )
     target_compile_definitions(revo-ctrl-ui-tests PRIVATE $<$<BOOL:${RSVG_FOUND}>:RC_HAVE_RSVG>)

@@ -847,6 +847,39 @@ fn set_touchpad(enabled: bool) -> Result<(), String> {
 
 // ---------------- NVIDIA on-demand ----------------
 
+fn parse_gpu_metrics(output: &str) -> Value {
+    let gpus: Vec<Value> = output
+        .lines()
+        .filter_map(|line| {
+            let cols: Vec<_> = line.rsplitn(9, ',').map(str::trim).collect();
+            if cols.len() != 9 {
+                return None;
+            }
+            let cells: Vec<&str> = cols.into_iter().rev().collect();
+            let num = |idx: usize| -> Value {
+                cells[idx]
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(Value::from)
+                    .unwrap_or(Value::Null)
+            };
+            Some(json!({
+                "name": cells[0].trim_matches('"'),
+                "temperature_c": num(1),
+                "utilization": num(2),
+                "memory_used_mib": num(3),
+                "memory_total_mib": num(4),
+                "power_draw_w": num(5),
+                "enforced_power_limit_w": num(6),
+                "sm_clock_mhz": num(7),
+                "mem_clock_mhz": num(8),
+            }))
+        })
+        .collect();
+    json!({"gpus": gpus})
+}
+
 fn gpu_metrics() -> Result<Value, String> {
     const KEYS: &[&str] = &[
         "name",
@@ -855,22 +888,13 @@ fn gpu_metrics() -> Result<Value, String> {
         "memory.used",
         "memory.total",
         "power.draw",
+        "enforced.power.limit",
+        "clocks.current.sm",
+        "clocks.current.memory",
     ];
     let query = format!("--query-gpu={}", KEYS.join(","));
     let output = command("nvidia-smi", &[&query, "--format=csv,noheader,nounits"])?;
-    let gpus: Vec<serde_json::Map<String, Value>> = output
-        .lines()
-        .filter_map(|line| {
-            let columns: Vec<_> = line.rsplitn(KEYS.len(), ',').map(str::trim).collect();
-            (columns.len() == KEYS.len()).then(|| {
-                KEYS.iter()
-                    .zip(columns.into_iter().rev())
-                    .map(|(key, value)| (key.to_string(), json!(value.trim_matches('"'))))
-                    .collect()
-            })
-        })
-        .collect();
-    Ok(json!({"gpus": gpus}))
+    Ok(parse_gpu_metrics(&output))
 }
 
 fn status<T: Serialize>(result: Result<T, String>) -> Value {
@@ -902,7 +926,22 @@ pub fn run(request: Request) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_xinput_device_enabled, parse_xinput_touchpad_id, parse_xrandr_query};
+    use super::{parse_gpu_metrics, parse_xinput_device_enabled, parse_xinput_touchpad_id, parse_xrandr_query};
+
+    #[test]
+    fn parses_nvidia_gpu_metrics_as_numbers() {
+        let out = parse_gpu_metrics(
+            "NVIDIA GeForce RTX 5090 Laptop GPU, 48, 25, 1600, 24463, 31.25, 95.00, 1890, 9001\n",
+        );
+        let g = &out["gpus"][0];
+        assert_eq!(g["name"], "NVIDIA GeForce RTX 5090 Laptop GPU");
+        assert_eq!(g["temperature_c"], 48.0);
+        assert_eq!(g["utilization"], 25.0);
+        assert_eq!(g["power_draw_w"], 31.25);
+        assert_eq!(g["enforced_power_limit_w"], 95.0);
+        assert_eq!(g["sm_clock_mhz"], 1890.0);
+        assert_eq!(g["mem_clock_mhz"], 9001.0);
+    }
 
     #[test]
     fn parses_xrandr_modes_and_rates() {

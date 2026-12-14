@@ -122,9 +122,12 @@ private:
 
     // GPU Tuning
     Pill* pill_gpu_tun_ = nullptr;
+    Button* btn_gpu_apply_ = nullptr;
+    Label* lbl_gpu_live_info_ = nullptr;
     CapsuleSlider* slider_gpu_pl_ = nullptr;
     SwitchToggle* sw_gpu_persist_ = nullptr;
     SwitchToggle* sw_gpu_lock_ = nullptr;
+    Expander* gpu_adv_exp_ = nullptr;
     CapsuleSlider* slider_gpu_cmin_ = nullptr;
     CapsuleSlider* slider_gpu_cmax_ = nullptr;
     ChipGroup seg_gpu_mem_;

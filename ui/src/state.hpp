@@ -98,6 +98,8 @@ struct GpuDraft {
     std::optional<double> sm_clock_mhz;
     std::optional<double> mem_clock_mhz;
     std::optional<double> power_draw_w;
+    std::optional<double> enforced_power_limit_w;
+    std::optional<double> software_cap_w;
 };
 
 struct AppState {
@@ -268,9 +270,17 @@ struct AppState {
         amd_status_live = tuning["amdPstate"].as_str("active");
         dynamic_epp_live = tuning["amdDynamicEpp"].as_str();
 
+        const GpuDraft prev_gpu_live = gpu_live;
         const auto& gpus = tuning["gpu"]["gpus"].as_arr();
         if (!gpus.empty()) {
             const auto& g = gpus[0];
+            if (g["supported_mem_clocks"].is_arr() && !g["supported_mem_clocks"].as_arr().empty()) {
+                gpu_caps.clear();
+                for (const auto& m : g["supported_mem_clocks"].as_arr()) {
+                    int mhz = static_cast<int>(m.as_int(0));
+                    if (mhz > 0) gpu_caps.push_back(mhz);
+                }
+            }
             gpu_live.available = true;
             gpu_live.index = static_cast<int>(g["index"].as_int(0));
             gpu_live.name = g["name"].as_str();
@@ -292,7 +302,9 @@ struct AppState {
             gpu_live.mem_total_mib = g["memory_total_mib"].opt_num();
             gpu_live.sm_clock_mhz = g["sm_clock_mhz"].opt_num();
             gpu_live.mem_clock_mhz = g["mem_clock_mhz"].opt_num();
-            gpu_live.power_draw_w = g["power_limit_w"].opt_num();
+            gpu_live.power_draw_w = g["power_draw_w"].opt_num();
+            gpu_live.enforced_power_limit_w = g["enforced_power_limit_w"].opt_num();
+            gpu_live.software_cap_w = g["software_cap_w"].opt_num();
         }
 
         if (!smu_last.is_null() && smu_last.is_obj() && !smu_last.as_obj().empty()) {
@@ -312,6 +324,19 @@ struct AppState {
             gpu_draft = gpu_live;
             dirty_tuning_initialized = true;
         } else {
+            gpu_draft.available = gpu_live.available;
+            gpu_draft.index = gpu_live.index;
+            if (!gpu_live.name.empty()) gpu_draft.name = gpu_live.name;
+            if (gpu_draft.power_w == prev_gpu_live.power_w) gpu_draft.power_w = gpu_live.power_w;
+            if (gpu_draft.persistence == prev_gpu_live.persistence) gpu_draft.persistence = gpu_live.persistence;
+            if (gpu_draft.lock_core == prev_gpu_live.lock_core &&
+                gpu_draft.lock_min_mhz == prev_gpu_live.lock_min_mhz &&
+                gpu_draft.lock_max_mhz == prev_gpu_live.lock_max_mhz) {
+                gpu_draft.lock_core = gpu_live.lock_core;
+                gpu_draft.lock_min_mhz = gpu_live.lock_min_mhz;
+                gpu_draft.lock_max_mhz = gpu_live.lock_max_mhz;
+            }
+            if (gpu_draft.mem_lock_mhz == prev_gpu_live.mem_lock_mhz) gpu_draft.mem_lock_mhz = gpu_live.mem_lock_mhz;
             gpu_draft.power_min_w = gpu_live.power_min_w;
             gpu_draft.power_max_w = gpu_live.power_max_w;
             gpu_draft.sm_max_mhz = gpu_live.sm_max_mhz;
@@ -322,6 +347,8 @@ struct AppState {
             gpu_draft.sm_clock_mhz = gpu_live.sm_clock_mhz;
             gpu_draft.mem_clock_mhz = gpu_live.mem_clock_mhz;
             gpu_draft.power_draw_w = gpu_live.power_draw_w;
+            gpu_draft.enforced_power_limit_w = gpu_live.enforced_power_limit_w;
+            gpu_draft.software_cap_w = gpu_live.software_cap_w;
             gpu_draft.supported_mem = gpu_caps;
         }
     }
@@ -362,6 +389,16 @@ struct AppState {
             if (gpu_draft.mem_lock_mhz != gpu_live.mem_lock_mhz) diffs.push_back("GPU Mem Clock");
         }
         return diffs;
+    }
+
+    bool has_pending_gpu_diffs() const {
+        if (!dirty_tuning_initialized || !gpu_draft.available) return false;
+        return gpu_draft.power_w != gpu_live.power_w ||
+               gpu_draft.persistence != gpu_live.persistence ||
+               gpu_draft.lock_core != gpu_live.lock_core ||
+               (gpu_draft.lock_core &&
+                (gpu_draft.lock_min_mhz != gpu_live.lock_min_mhz || gpu_draft.lock_max_mhz != gpu_live.lock_max_mhz)) ||
+               gpu_draft.mem_lock_mhz != gpu_live.mem_lock_mhz;
     }
 
     Json build_tuning_config(bool only_changed = false) const {
