@@ -193,11 +193,41 @@ struct AppState {
     }
 
     // Built-in fan draft
+    static constexpr int min_fan_duty = 25;
     std::string fan_channel;
     std::string fan_mode = "auto"; // "auto" | "curve" | "manual"
     std::string fan_source = "cpu";
     int fan_manual_duty = 50;
     std::vector<CurvePt> fan_points = {{35, 30}, {50, 40}, {65, 58}, {80, 82}, {92, 100}};
+
+    const Json& selected_active_fan() const {
+        if (fan["active_channels"].is_obj()) return fan["active_channels"][fan_channel];
+        return fan["active"]["channel"].as_str() == fan_channel ? fan["active"] : fan["active_channels"];
+    }
+
+    int live_fan_duty() const {
+        for (const auto& channel : fan["channels"].as_arr()) {
+            if (channel["id"].as_str() == fan_channel) {
+                return static_cast<int>(channel["duty"].as_int(fan_manual_duty));
+            }
+        }
+        return fan_manual_duty;
+    }
+
+    void sync_selected_fan(bool load_curve = false) {
+        const auto& active = selected_active_fan();
+        fan_mode = active["kind"].as_str("auto");
+        if (fan_mode == "manual") {
+            fan_manual_duty = std::clamp(live_fan_duty(), min_fan_duty, 100);
+        } else if (load_curve && fan_mode == "curve") {
+            fan_source = active["source"].as_str("cpu");
+            fan_points.clear();
+            for (const auto& point : active["points"].as_arr()) {
+                fan_points.push_back({static_cast<int>(point["c"].as_int()),
+                                      static_cast<int>(point["duty"].as_int())});
+            }
+        }
+    }
 
     // Cooler draft
     std::string cooler_pump = "7v";

@@ -427,26 +427,7 @@ static void sync_fan_cooler_lighting_from_state(AppContext* ctx) {
     const int64_t fan_now_ms = monotonic_ms();
     const bool fan_user_recent =
         ctx->fan_user_ts_ms > 0 && (fan_now_ms - ctx->fan_user_ts_ms) < 15000;
-    for (const auto& c : chs) {
-        if (c["id"].as_str() == st.fan_channel) {
-            std::string m = c["mode"].as_str("auto");
-            if (!fan_user_recent) {
-                if (m == "curve" || m == "manual" || m == "auto") st.fan_mode = m;
-                if (m == "manual") {
-                    int d = static_cast<int>(c["duty"].as_int(st.fan_manual_duty));
-                    if (d >= 0 && d <= 100) st.fan_manual_duty = d;
-                }
-            }
-        }
-    }
-    if (!fan_user_recent && st.fan["active"].is_obj()) {
-        std::string am = st.fan["active"]["kind"].as_str();
-        if (am == "curve" || am == "manual" || am == "auto") st.fan_mode = am;
-        if (am == "manual" && st.fan["active"]["duty"].is_num()) {
-            int d = static_cast<int>(st.fan["active"]["duty"].as_int(st.fan_manual_duty));
-            if (d >= 0 && d <= 100) st.fan_manual_duty = d;
-        }
-    }
+    if (!fan_user_recent) st.sync_selected_fan();
 
     if (st.cooler["connected"].as_bool()) {
         std::string pm = st.cooler["pump"].as_str();
@@ -673,12 +654,12 @@ static void handle_tuning_reply(AppContext* ctx, bool ok, const Json& res, const
     refresh_active_view(ctx);
 }
 
-static void ensure_startup_tuning(AppContext* ctx) {
+static void refresh_saved_tuning(AppContext* ctx, bool retry = false) {
     if (!ctx || ctx->closing || ctx->state.tuning_busy || !ctx->ipc.is_connected()) return;
     ctx->state.tuning_busy = true;
     ctx->state.tuning_error.clear();
     refresh_active_view(ctx);
-    ctx->ipc.call("tuning_ensure", Json::object(), [ctx](bool ok, const Json& res, const std::string& err) {
+    ctx->ipc.call(retry ? "tuning_restore" : "tuning_ensure", Json::object(), [ctx](bool ok, const Json& res, const std::string& err) {
         handle_tuning_reply(ctx, ok, res, err, false, "");
     });
 }
@@ -695,15 +676,16 @@ static void send_subscribe(AppContext* ctx) {
             return;
         }
         ingest_snapshot(ctx, snap);
-        ensure_startup_tuning(ctx);
+        refresh_saved_tuning(ctx);
     });
 }
 
 static void cancel_fan_debounce(AppContext* ctx) {
-    auto it = ctx->debounce_timers.find("fan_ctrl");
-    if (it != ctx->debounce_timers.end() && it->second && ctx->backend) {
-        ctx->backend->cancel_timer(it->second);
-        it->second = 0;
+    for (auto& [key, timer] : ctx->debounce_timers) {
+        if (key.rfind("fan_ctrl/", 0) == 0 && timer && ctx->backend) {
+            ctx->backend->cancel_timer(timer);
+            timer = 0;
+        }
     }
 }
 
@@ -713,26 +695,21 @@ static void on_fan_cmd_reply(AppContext* ctx, bool ok, const Json&, const std::s
 
 static void send_debounced_fan(AppContext* ctx, Json req, int delay_ms) {
     ctx->fan_user_ts_ms = monotonic_ms();
-    cancel_fan_debounce(ctx);
-    ctx->debounce_payloads["fan_ctrl"] = std::move(req);
-    if (delay_ms <= 0) {
-        if (!ctx->closing) {
-            ctx->ipc.call("fan_cmd", Json(JsonObject{{"request", ctx->debounce_payloads["fan_ctrl"]}}),
-                [ctx](bool ok, const Json& res, const std::string& err) {
-                    on_fan_cmd_reply(ctx, ok, res, err);
-                });
-        }
-        return;
-    }
-    if (!ctx->backend) return;
-    ctx->debounce_timers["fan_ctrl"] = ctx->backend->add_timer(delay_ms, false, [ctx]() {
-        ctx->debounce_timers["fan_ctrl"] = 0;
+    const auto key = "fan_ctrl/" + req["channel"].as_str();
+    auto& timer = ctx->debounce_timers[key];
+    if (timer && ctx->backend) ctx->backend->cancel_timer(timer);
+    timer = 0;
+    ctx->debounce_payloads[key] = std::move(req);
+    auto send = [ctx, key]() {
+        ctx->debounce_timers[key] = 0;
         if (ctx->closing) return;
-        ctx->ipc.call("fan_cmd", Json(JsonObject{{"request", ctx->debounce_payloads["fan_ctrl"]}}),
+        ctx->ipc.call("fan_cmd", Json(JsonObject{{"request", ctx->debounce_payloads[key]}}),
             [ctx](bool ok, const Json& res, const std::string& err) {
                 on_fan_cmd_reply(ctx, ok, res, err);
             });
-    });
+    };
+    if (delay_ms <= 0) send();
+    else if (ctx->backend) timer = ctx->backend->add_timer(delay_ms, false, send);
 }
 
 static void send_debounced_cooler(AppContext* ctx, const std::string& key, Json req, int delay_ms = 80) {
@@ -904,7 +881,7 @@ static void setup_actions(AppContext* ctx) {
     };
 
     a.ensure_tuning = [ctx]() {
-        ensure_startup_tuning(ctx);
+        refresh_saved_tuning(ctx, true);
     };
 
     a.refresh_tuning = [ctx]() {
@@ -1122,7 +1099,7 @@ static void setup_actions(AppContext* ctx) {
         send_debounced_fan(ctx, Json(JsonObject{
             {"action", "fan_manual"},
             {"channel", channel},
-            {"duty", std::clamp(duty, 0, 100)}
+            {"duty", std::clamp(duty, AppState::min_fan_duty, 100)}
         }), immediate ? 0 : 40);
     };
 
@@ -1557,9 +1534,6 @@ static bool build_window(AppContext* ctx) {
             if (act == "show") {
                 if (data["mode"].is_str()) apply_mode(ctx, data["mode"].as_str(), false);
                 if (ctx->backend) ctx->backend->raise();
-                if (!ctx->state.tuning_busy && ctx->state.pending_tuning_diffs().empty()) {
-                    ensure_startup_tuning(ctx);
-                }
             } else if (act == "quit") {
                 ctx->closing = true;
                 if (ctx->backend) ctx->backend->request_quit();

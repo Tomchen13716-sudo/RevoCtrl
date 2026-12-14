@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitCode, Output, Stdio},
@@ -202,23 +202,23 @@ fn tuning_last_path() -> PathBuf {
     linux::config_dir().join("tuning-last.json")
 }
 
-fn load_tuning_last() -> Option<Value> {
-    let text = fs::read_to_string(tuning_last_path()).ok()?;
-    let val: Value = serde_json::from_str(&text).ok()?;
-    val.as_object().is_some_and(|m| !m.is_empty()).then_some(val)
+fn load_tuning_last() -> io::Result<Option<Value>> {
+    let text = match fs::read_to_string(tuning_last_path()) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let val: Value = serde_json::from_str(&text)?;
+    let config = val.as_object().ok_or_else(|| io::Error::other("Expected a tuning object"))?;
+    Ok((!config.is_empty()).then_some(val))
 }
 
-fn save_tuning_last(cfg: &Value) {
-    if cfg.as_object().is_none_or(|m| m.is_empty()) {
-        return;
-    }
+fn save_tuning_last(cfg: &Value) -> io::Result<()> {
     let path = tuning_last_path();
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent)?;
     }
-    if let Ok(text) = serde_json::to_string_pretty(cfg) {
-        let _ = fs::write(path, text);
-    }
+    linux::write_atomic(&path, |file| Ok(serde_json::to_writer_pretty(file, cfg)?))
 }
 
 fn merge_tuning_apply(dst: &mut Value, config: &Value, report: &Value) {
@@ -234,6 +234,11 @@ fn merge_tuning_apply(dst: &mut Value, config: &Value, report: &Value) {
         })
         .unwrap_or_default();
     let target_ok = |name: &str| !failed.contains(name);
+    let gpu_applied = |name: &str| {
+        target_ok(name) && report["results"].as_array().is_some_and(|items| {
+            items.iter().any(|item| item["target"] == name && item["ok"] == true)
+        })
+    };
 
     if !dst.is_object() {
         *dst = json!({});
@@ -241,7 +246,10 @@ fn merge_tuning_apply(dst: &mut Value, config: &Value, report: &Value) {
     let root = dst.as_object_mut().expect("object");
 
     if let Some(gpu_cfg) = config.get("gpu").and_then(Value::as_object) {
-        if !gpu_cfg.is_empty() {
+        if ["gpu/power-limit", "gpu/persistence", "gpu/lock-gpu-clocks",
+            "gpu/reset-gpu-clocks", "gpu/lock-memory-clocks", "gpu/reset-memory-clocks"]
+            .into_iter().any(gpu_applied)
+        {
             let entry = root.entry("gpu").or_insert_with(|| json!({}));
             if !entry.is_object() {
                 *entry = json!({});
@@ -251,33 +259,33 @@ fn merge_tuning_apply(dst: &mut Value, config: &Value, report: &Value) {
                 gpu_dst.insert("index".into(), idx.clone());
             }
             if let Some(pl) = gpu_cfg.get("powerLimitW") {
-                if target_ok("gpu/power-limit") {
+                if gpu_applied("gpu/power-limit") {
                     gpu_dst.insert("powerLimitW".into(), pl.clone());
                 }
             }
             if let Some(p) = gpu_cfg.get("persistence") {
-                if target_ok("gpu/persistence") {
+                if gpu_applied("gpu/persistence") {
                     gpu_dst.insert("persistence".into(), p.clone());
                 }
             }
             if let Some(lgc) = gpu_cfg.get("lockGpuClocks") {
-                if target_ok("gpu/lock-gpu-clocks") {
+                if gpu_applied("gpu/lock-gpu-clocks") {
                     gpu_dst.insert("lockGpuClocks".into(), lgc.clone());
                     gpu_dst.remove("resetGpuClocks");
                 }
             } else if gpu_cfg.get("resetGpuClocks").and_then(Value::as_bool) == Some(true)
-                && target_ok("gpu/reset-gpu-clocks")
+                && gpu_applied("gpu/reset-gpu-clocks")
             {
                 gpu_dst.remove("lockGpuClocks");
                 gpu_dst.remove("resetGpuClocks");
             }
             if let Some(lmc) = gpu_cfg.get("lockMemoryClocks") {
-                if target_ok("gpu/lock-memory-clocks") {
+                if gpu_applied("gpu/lock-memory-clocks") {
                     gpu_dst.insert("lockMemoryClocks".into(), lmc.clone());
                     gpu_dst.remove("resetMemoryClocks");
                 }
             } else if gpu_cfg.get("resetMemoryClocks").and_then(Value::as_bool) == Some(true)
-                && target_ok("gpu/reset-memory-clocks")
+                && gpu_applied("gpu/reset-memory-clocks")
             {
                 gpu_dst.remove("lockMemoryClocks");
                 gpu_dst.remove("resetMemoryClocks");
@@ -647,6 +655,7 @@ struct SharedState {
     smu_last: Option<Value>,
     pbo_last: Option<Value>,
     tuning_last: Option<Value>,
+    tuning_restore_error: Option<String>,
     gpu_caps: Option<Vec<u64>>,
     fan_state: Value,
     cooler_state: Value,
@@ -663,7 +672,10 @@ impl SharedState {
     fn new(prefs: UiPrefs) -> Self {
         tuning::ensure_runtime_dir();
         let fan_initial = fan::status();
-        let tuning_last = load_tuning_last();
+        let (tuning_last, tuning_restore_error) = match load_tuning_last() {
+            Ok(value) => (value, None),
+            Err(err) => (None, Some(format!("Could not load saved tuning: {err}"))),
+        };
         let smu_last = load_smu_last().or_else(|| {
             tuning_last
                 .as_ref()
@@ -675,6 +687,7 @@ impl SharedState {
             smu_last,
             pbo_last: load_pbo_last(),
             tuning_last,
+            tuning_restore_error,
             gpu_caps: None,
             fan_state: fan_initial,
             cooler_state: json!({
@@ -769,9 +782,26 @@ impl Daemon {
     }
 
     fn start_workers(self: &Arc<Self>) {
-        self.start_local_fan_if_available();
+        if fan::privileged_recovery_pending() {
+            let d = Arc::clone(self);
+            let _ = self.fan_lane.send(Box::new(move || {
+                if let Err(error) = d.start_service(Service::Fan, true) {
+                    d.handle_worker_event(Service::Fan, "exit", &json!({
+                        "detail": format!("Pending fan recovery: {error}")
+                    }));
+                }
+            }));
+        } else {
+            self.start_local_fan_if_available();
+        }
         self.start_cooler_thread();
         self.start_telemetry_thread();
+        if self.state.lock().unwrap().tuning_last.is_some() {
+            let d = Arc::clone(self);
+            let _ = self.tuning_lane.send(Box::new(move || {
+                let _ = d.restore_saved_tuning();
+            }));
+        }
         // Probe lighting & restore turbo preference silently (non-elevated)
         let d = Arc::clone(self);
         thread::spawn(move || {
@@ -792,8 +822,14 @@ impl Daemon {
     }
 
     fn start_local_fan_if_available(self: &Arc<Self>) {
-        let Ok(session) = fan::Session::open_unprivileged_only() else {
-            return;
+        let session = match fan::Session::open_unprivileged_only() {
+            Ok(session) => session,
+            Err(err) => {
+                if fan::local_recovery_pending() {
+                    self.handle_worker_event(Service::Fan, "exit", &json!({"detail": err}));
+                }
+                return;
+            }
         };
         let (tx, rx) = mpsc::channel::<fan::Request>();
         *self.local_fan_tx.lock().unwrap() = Some(tx);
@@ -1342,19 +1378,29 @@ impl Daemon {
         self.tuning_apply_internal(config, true)
     }
 
-    fn tuning_ensure(self: &Arc<Self>) -> Result<Value, String> {
-        let mut cfg = self
-            .state
-            .lock()
-            .unwrap()
-            .tuning_last
-            .clone()
-            .unwrap_or_else(|| json!({}));
-        if !cfg.is_object() {
-            cfg = json!({});
+    fn tuning_ensure(&self) -> Result<Value, String> {
+        if let Some(error) = self.state.lock().unwrap().tuning_restore_error.clone() {
+            return Err(error);
         }
-        cfg["verify"] = json!(true);
-        self.tuning_apply_internal(&cfg, false)
+        Ok(json!({ "tuning": self.read_tuning_with_caps() }))
+    }
+
+    fn restore_saved_tuning(self: &Arc<Self>) -> Result<Value, String> {
+        let saved = self.state.lock().unwrap().tuning_last.clone();
+        let Some(mut config) = saved else {
+            return self.tuning_ensure();
+        };
+        config.as_object_mut().expect("saved tuning object").remove("verify");
+        let result = self.tuning_apply_internal(&config, false);
+        let error = match &result {
+            Ok(report) => report["results"].as_array().and_then(|items| {
+                let errors: Vec<_> = items.iter().filter_map(|item| item["error"].as_str()).collect();
+                (!errors.is_empty()).then(|| errors.join("; "))
+            }),
+            Err(err) => Some(err.clone()),
+        };
+        self.state.lock().unwrap().tuning_restore_error = error;
+        result
     }
 
     fn tuning_apply_internal(self: &Arc<Self>, config: &Value, persist: bool) -> Result<Value, String> {
@@ -1381,8 +1427,26 @@ impl Daemon {
                     .unwrap_or_else(|| json!({}));
                 merge_tuning_apply(&mut saved, config, &val);
                 if saved.as_object().is_some_and(|m| !m.is_empty()) {
-                    save_tuning_last(&saved);
-                    self.state.lock().unwrap().tuning_last = Some(saved);
+                    match save_tuning_last(&saved) {
+                        Ok(()) => {
+                            let mut st = self.state.lock().unwrap();
+                            st.tuning_last = Some(saved);
+                            if val["failed"].as_u64() == Some(0) {
+                                st.tuning_restore_error = None;
+                            }
+                        }
+                        Err(err) => {
+                            let failed = val["failed"].as_u64().unwrap_or(0);
+                            val["failed"] = json!(failed + 1);
+                            if let Some(items) = val["results"].as_array_mut() {
+                                items.push(json!({
+                                    "target": "tuning/save",
+                                    "ok": false,
+                                    "error": format!("Could not save tuning: {err}")
+                                }));
+                            }
+                        }
+                    }
                 }
             }
             let updated = self.read_tuning_with_caps();
@@ -1779,6 +1843,10 @@ impl Daemon {
                 Ok(v) => (v, false),
                 Err(e) => (json!({"error": e}), true),
             },
+            "tuning_restore" => match self.restore_saved_tuning() {
+                Ok(v) => (v, false),
+                Err(e) => (json!({"error": e}), true),
+            },
             "pbo_read" => match self.pbo_read() {
                 Ok(v) => (v, false),
                 Err(e) => (json!({"error": e}), true),
@@ -1819,9 +1887,8 @@ impl Daemon {
                 }
             }
             "fan_read" => {
-                let has_local = self.local_fan_tx.lock().unwrap().is_some();
-                if has_local {
-                    let _ = self.send_service(Service::Fan, &json!({"action": "fan_status"}), false);
+                let requested = self.send_service(Service::Fan, &json!({"action": "fan_status"}), false);
+                if requested.is_ok() || fan::privileged_recovery_pending() || fan::local_recovery_pending() {
                     (self.state.lock().unwrap().fan_state.clone(), false)
                 } else {
                     let s = fan::status();
@@ -1832,7 +1899,11 @@ impl Daemon {
             "fan_cmd" => {
                 let f_req = req["request"].clone();
                 let action = f_req["action"].as_str().unwrap_or("");
-                let elevate = action != "fan_restore" && action != "fan_status";
+                let elevate = match action {
+                    "fan_status" => false,
+                    "fan_restore" => fan::privileged_recovery_pending(),
+                    _ => true,
+                };
                 match self.send_service(Service::Fan, &f_req, elevate) {
                     Ok(()) => (json!({"ok": true}), false),
                     Err(e) => (json!({"error": e}), true),
@@ -1994,7 +2065,7 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
                         }));
                     }
                     // SMU/tuning/PBO/preset calls serialize on the tuning lane so pkexec/SMU calls never race or stall other controls.
-                    "tuning_read" | "tuning_apply" | "tuning_ensure" | "pbo_read" | "pbo_apply" | "preset_apply" => {
+                    "tuning_read" | "tuning_apply" | "tuning_ensure" | "tuning_restore" | "pbo_read" | "pbo_apply" | "preset_apply" => {
                         let d = Arc::clone(&daemon);
                         let reply_tx = tx.clone();
                         let _ = daemon.tuning_lane.send(Box::new(move || {
@@ -2168,11 +2239,6 @@ fn main() -> ExitCode {
         daemon.open_or_raise_ui(Some(m));
     } else if !daemon_only {
         daemon.open_or_raise_ui(None);
-    } else if daemon.state.lock().unwrap().tuning_last.is_some() {
-        let d = Arc::clone(&daemon);
-        let _ = daemon.tuning_lane.send(Box::new(move || {
-            let _ = d.tuning_ensure();
-        }));
     }
 
     while !daemon.stop.load(Ordering::Acquire) {
@@ -2371,5 +2437,17 @@ mod tests {
         assert!(dst["gpu"].get("lockGpuClocks").is_none());
         assert_eq!(dst["cpu"]["policies"][0]["governor"], "performance");
         assert!(dst["cpu"]["policies"][0].get("maxFreqKhz").is_none());
+    }
+
+    #[test]
+    fn rejected_gpu_update_leaves_all_saved_gpu_settings_intact() {
+        let original = json!({"gpu": {"index": 0, "powerLimitW": 60}});
+        let mut saved = original.clone();
+        let request = json!({"gpu": {
+            "index": 1, "powerLimitW": 50, "lockGpuClocks": {"min": 800, "max": 1600}
+        }});
+        let report = json!({"results": [{"target": "gpu/power-limit", "ok": false}]});
+        merge_tuning_apply(&mut saved, &request, &report);
+        assert_eq!(saved, original);
     }
 }

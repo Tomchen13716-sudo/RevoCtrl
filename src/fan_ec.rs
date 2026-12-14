@@ -41,9 +41,9 @@ pub struct Profile {
 
 impl Profile {
     pub fn raw(&self, duty: u8) -> u8 {
-        let duty = u16::from(duty.min(100));
-        let max = self.max.max(1);
-        ((duty * max + 50) / 100).min(255) as u8
+        let duty = u32::from(duty.min(100));
+        let max = u32::from(self.max.clamp(1, 255));
+        ((duty * max + 50) / 100).max(1) as u8
     }
 
     pub fn check(&self) -> Result<(), String> {

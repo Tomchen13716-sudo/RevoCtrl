@@ -645,6 +645,8 @@ void FullView::build() {
         seg_fan_chan_->set_on_change([this](const std::string& sid) {
             if (syncing_) return;
             state_->fan_channel = sid;
+            state_->sync_selected_fan(true);
+            refresh();
         });
 
         auto seg_fsrc_owned = std::make_unique<SegmentedBar>(pal, std::vector<std::pair<std::string, std::string>>{
@@ -737,7 +739,7 @@ void FullView::build() {
         add_tpl("Balanced", {{35, 30}, {50, 40}, {65, 58}, {80, 82}, {92, 100}});
         add_tpl("Performance", {{30, 40}, {50, 55}, {65, 75}, {80, 100}});
 
-        slider_fan_manual_ = fan_card->body()->add<CapsuleSlider>(pal, i18n_->t("Manual Duty"), 0.0, 100.0, 1.0, CapsuleTone::Cyan);
+        slider_fan_manual_ = fan_card->body()->add<CapsuleSlider>(pal, i18n_->t("Manual Duty"), AppState::min_fan_duty, 100.0, 1.0, CapsuleTone::Cyan);
         slider_fan_manual_->set_on_change([this](double v) {
             int d = static_cast<int>(std::llround(v));
             char buf[16];
@@ -2120,10 +2122,8 @@ void FullView::refresh() {
     std::string fmode = state_->fan_mode.empty() ? "auto" : state_->fan_mode;
     seg_fan_mode_->set_active(fmode, false);
     seg_fan_src_->set_active(state_->fan_source, false);
-    const auto& fan_active = state_->fan["active"];
-    std::string active_kind = fan_active.is_obj() ? fan_active["kind"].as_str() : "auto";
-    int live_duty = fan_active.is_obj() ? static_cast<int>(fan_active["duty"].as_int(50))
-        : (!state_->fan["channels"].as_arr().empty() ? static_cast<int>(state_->fan["channels"].as_arr()[0]["duty"].as_int(50)) : 50);
+    std::string active_kind = state_->selected_active_fan()["kind"].as_str("auto");
+    int live_duty = state_->live_fan_duty();
     if (fmode != active_kind && state_->fan["available"].as_bool()) {
         std::snprintf(buf, sizeof(buf), "%s · %s", fmode.c_str(), i18n_->t("Applying..."));
         pill_fan_->set_pill(buf, PillKind::Warn);

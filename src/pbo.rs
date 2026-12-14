@@ -494,9 +494,10 @@ pub struct PboConfig {
     pub chtc_c: Option<u32>,
 }
 
-fn set_co_single(codename: u32, core: usize, offset: i32, slots: &[(u32, u32)]) -> Result<(), String> {
+fn set_co_single(codename: u32, core: usize, offset: i32, slots: &[(u32, u32)]) -> Result<i32, String> {
     let prof = smu_profile(codename);
-    let clamped = offset.clamp(prof.co_min, prof.co_max) as i16 as u16 as u32;
+    let effective = offset.clamp(prof.co_min, prof.co_max);
+    let clamped = effective as i16 as u16 as u32;
     let mask = encode_core_mask(codename, core, slots);
     let cmd = prof.set_co.ok_or_else(|| "CO write unsupported on this CPU".to_owned())?;
     let (status, _) = if prof.two_arg_co {
@@ -508,7 +509,7 @@ fn set_co_single(codename: u32, core: usize, offset: i32, slots: &[(u32, u32)]) 
         rsmu_send_with(Some(codename), cmd, &[arg0])?
     };
     if status == 0x01 {
-        Ok(())
+        Ok(effective)
     } else {
         Err(format!("Core {core}: {} (0x{status:02X})", smu_return_str(status)))
     }
@@ -584,9 +585,8 @@ pub fn apply_config(raw: &str) -> Result<Value, String> {
     if let Some(ref list) = cfg.per_core_co {
         let mut ok_cnt = 0usize;
         for (idx, &val) in list.iter().take(cores).enumerate() {
-            let want = val.clamp(-50, 30);
             match set_co_single(codename, idx, val, &slots) {
-                Ok(()) => {
+                Ok(want) => {
                     ok_cnt += 1;
                     co_intent.push((idx, want));
                 }
@@ -598,10 +598,9 @@ pub fn apply_config(raw: &str) -> Result<Value, String> {
         }
     } else if let Some(all) = cfg.all_co {
         let mut ok_cnt = 0usize;
-        let want = all.clamp(-50, 30);
         for idx in 0..cores {
             match set_co_single(codename, idx, all, &slots) {
-                Ok(()) => {
+                Ok(want) => {
                     ok_cnt += 1;
                     co_intent.push((idx, want));
                 }
@@ -609,7 +608,7 @@ pub fn apply_config(raw: &str) -> Result<Value, String> {
             }
         }
         if ok_cnt > 0 {
-            applied.push(json!({"target": "pbo.all_co", "value": all, "cores": ok_cnt}));
+            applied.push(json!({"target": "pbo.all_co", "value": co_intent[0].1, "cores": ok_cnt}));
         }
     }
 

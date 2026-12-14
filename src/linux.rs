@@ -2,10 +2,11 @@ use serde::Serialize;
 use std::{
     env, fs,
     io::{self, BufRead, Read, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output},
     ptr,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 fn is_exec_file(path: &Path) -> bool {
@@ -81,6 +82,51 @@ pub fn config_home() -> PathBuf {
 
 pub fn config_dir() -> PathBuf {
     config_home().join("revo-ctrl")
+}
+
+/// Write and sync a private sibling before atomically replacing the destination.
+pub fn write_atomic(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (temp, mut file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp = dir.join(format!(".revo-ctrl-{}-{id}.tmp", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let result = (|| {
+        write(&mut file)?;
+        file.sync_all()?;
+        fs::rename(&temp, path)?;
+        fs::File::open(dir)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn failed_atomic_write_leaves_previous_contents() {
+    let dir = env::temp_dir().join(format!("revo-atomic-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("tuning-last.json");
+    fs::write(&path, b"{\"old\":1}").unwrap();
+    let failed = write_atomic(&path, |file| {
+        file.write_all(b"{\"new\":")?;
+        Err(io::Error::other("simulated write failure"))
+    });
+    assert!(failed.is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"{\"old\":1}");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    write_atomic(&path, |file| file.write_all(b"{\"new\":2}")).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"{\"new\":2}");
+    fs::remove_dir_all(dir).unwrap();
 }
 
 pub fn legacy_config_dir() -> PathBuf {

@@ -3,7 +3,10 @@
 //! 2. Standard kernel `hwmon` PWM nodes
 //! 3. Fallback `ec_sys` debugfs EC RAM registers
 
+mod recovery;
+
 use crate::{fan_ec, linux, tuxedo};
+use recovery::{Journal, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -22,6 +25,7 @@ use std::{
 };
 
 const PWM_MAX: f64 = 255.0;
+const MIN_FAN_DUTY: u8 = 25;
 /// Poll interval of the fan session loop.
 const TICK: Duration = Duration::from_millis(1_000);
 /// Manual duty must be re-written this often so the EC firmware curve does not
@@ -43,7 +47,6 @@ pub const TEMP_MIN: i32 = 20;
 pub const TEMP_MAX: i32 = 105;
 
 pub const SOCKET: &str = "/run/revo-ctrl/fan.sock";
-pub const PID_FILE: &str = "/run/revo-ctrl/fan.pid";
 const ROOT_EC_PROFILE: &str = "/etc/revo-ctrl/fan-ec";
 
 const NO_PWM_HINT: &str =
@@ -127,16 +130,6 @@ fn raw_duty(duty: u8) -> u32 {
 
 fn number(path: &Path) -> Option<u32> {
     linux::text(path).and_then(|value| value.parse::<u32>().ok())
-}
-
-/// Channel mode reported to clients: derived from this fan session's takeover
-/// state, never from `R_UW_MODE_ENABLE` (it stays 0x81 in BIOS auto too).
-fn takeover_mode(active: Option<(&str, Kind)>, id: &str) -> &'static str {
-    match active.filter(|(channel, _)| *channel == id).map(|(_, kind)| kind) {
-        Some(Kind::Manual) => "manual",
-        Some(Kind::Curve) => "curve",
-        None => "auto",
-    }
 }
 
 fn mode_of(value: Option<String>) -> String {
@@ -383,15 +376,51 @@ pub fn dump_ec() -> Result<Value, String> {
 struct Handles {
     pwm: File,
     enable: Option<File>,
-    original_pwm: String,
-    original_enable: Option<String>,
-    touched: bool,
+    original: Option<(u8, Option<u32>)>,
+}
+
+fn pwm_device(channel: &Channel) -> io::Result<PathBuf> {
+    if let Some(device) = channel.pwm.parent().and_then(|dir| dir.join("device").canonicalize().ok()) {
+        return Ok(device.join(&channel.chip).join(channel.pwm.file_name().expect("PWM node")));
+    }
+    channel.pwm.canonicalize()
+}
+
+fn restore_pwm(handles: &mut Handles, duty: u8, mode: Option<u32>) -> Result<(), String> {
+    if mode.is_some() != handles.enable.is_some() {
+        return Err("Fan mode interface changed".into());
+    }
+    let duty = put(&mut handles.pwm, duty.to_string().as_bytes());
+    if let (Some(file), Some(mode)) = (&mut handles.enable, mode) {
+        put(file, mode.to_string().as_bytes()).map_err(|error| format!("Restore mode: {error}"))?;
+    }
+    if mode.is_none() || mode == Some(1) {
+        duty.map_err(|error| format!("Restore PWM: {error}"))?;
+    }
+    Ok(())
+}
+
+pub fn privileged_recovery_pending() -> bool {
+    recovery::root_pending()
+}
+
+pub fn local_recovery_pending() -> bool {
+    recovery::user_pending()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Curve,
     Manual,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Curve => "curve",
+            Self::Manual => "manual",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -420,7 +449,7 @@ pub struct Session {
     root: PathBuf,
     channels: Vec<Channel>,
     handles: BTreeMap<String, Handles>,
-    active: Option<Active>,
+    active: Vec<Active>,
     ec: Option<fan_ec::Ec>,
     ec_active: Option<EcActive>,
     uw: Option<tuxedo::Fans>,
@@ -428,48 +457,51 @@ pub struct Session {
     tuxedo_needs_auto: bool,
     pending_tuxedo_auto: Option<Instant>,
     retry_restore: bool,
+    journal: Option<Journal>,
     stop: bool,
 }
 
 impl Session {
     pub fn open() -> Result<Session, String> {
-        Session::open_at(&sysfs())
+        Self::open_session(true)
     }
 
     pub fn open_unprivileged_only() -> Result<Session, String> {
+        Self::open_session(false)
+    }
+
+    fn open_session(allow_ec: bool) -> Result<Self, String> {
         let root = sysfs();
-        if let Ok(fans) = tuxedo::open() {
-            return Ok(Session::with_tuxedo(&root, fans));
-        }
-        let channels = scan_at(&root);
-        let mut handles = BTreeMap::new();
-        for channel in &channels {
-            let Ok(pwm) = OpenOptions::new().read(true).write(true).open(&channel.pwm) else {
-                continue;
-            };
-            let enable = channel
-                .enable
-                .as_ref()
-                .and_then(|path| OpenOptions::new().read(true).write(true).open(path).ok());
-            handles.insert(
-                channel.id.clone(),
-                Handles {
-                    pwm,
-                    enable,
-                    original_pwm: linux::text(&channel.pwm).unwrap_or_default(),
-                    original_enable: channel.enable.as_ref().and_then(|path| linux::text(path)),
-                    touched: false,
-                },
-            );
-        }
-        if handles.is_empty() {
-            return Err("No unprivileged fan control channel".to_owned());
-        }
-        Ok(Session {
-            root,
+        let (journal, entries) = Journal::open_for_session()
+            .map_err(|error| format!("Could not open fan recovery file: {error}"))?;
+        let candidate = match entries.first() {
+            Some(Snapshot::Pwm { .. }) => Self::open_pwm_at(&root),
+            Some(Snapshot::Ec { .. }) if allow_ec => Self::open_ec_at(&root),
+            Some(Snapshot::Ec { .. }) => Err("EC recovery needs the privileged fan worker".into()),
+            Some(Snapshot::Tuxedo) => tuxedo::open().map(|fans| Self::with_tuxedo(&root, fans)),
+            None => {
+                if let Ok(fans) = tuxedo::open() {
+                    Ok(Self::with_tuxedo(&root, fans))
+                } else {
+                    Self::open_pwm_at(&root).or_else(|error| {
+                        if allow_ec { Self::open_ec_at(&root) } else { Err(error) }
+                    })
+                }
+            }
+        };
+        let mut session = candidate.map_err(|error| {
+            if entries.is_empty() { error } else { format!("Pending fan recovery: {error}") }
+        })?;
+        session.recover(journal, entries)?;
+        Ok(session)
+    }
+
+    fn new(root: &Path, channels: Vec<Channel>) -> Self {
+        Self {
+            root: root.to_owned(),
             channels,
-            handles,
-            active: None,
+            handles: BTreeMap::new(),
+            active: Vec::new(),
             ec: None,
             ec_active: None,
             uw: None,
@@ -477,82 +509,95 @@ impl Session {
             tuxedo_needs_auto: false,
             pending_tuxedo_auto: None,
             retry_restore: false,
+            journal: None,
             stop: false,
-        })
-    }
-
-    fn open_at(root: &Path) -> Result<Session, String> {
-        if let Ok(fans) = tuxedo::open() {
-            return Ok(Session::with_tuxedo(root, fans));
         }
-        Session::open_pwm_at(root)
     }
 
-    fn with_tuxedo(root: &Path, fans: tuxedo::Fans) -> Session {
+    fn with_tuxedo(root: &Path, fans: tuxedo::Fans) -> Self {
         let channels = tuxedo_channels(&fans);
-        let d1 = channels.first().map(|c| c.duty).unwrap_or(0);
-        let d2 = channels.get(1).map(|c| c.duty).unwrap_or(d1);
-        Session {
-            root: root.to_owned(),
-            channels,
-            handles: BTreeMap::new(),
-            active: None,
-            ec: None,
-            ec_active: None,
-            uw: Some(fans),
-            cached_tuxedo_duties: Some((d1, d2)),
-            tuxedo_needs_auto: true,
-            pending_tuxedo_auto: None,
-            retry_restore: false,
-            stop: false,
-        }
+        let mut session = Self::new(root, channels);
+        session.cached_tuxedo_duties = Some((session.channels[0].duty, session.channels[1].duty));
+        session.uw = Some(fans);
+        session
     }
 
-    fn open_pwm_at(root: &Path) -> Result<Session, String> {
-        let channels = scan_at(root);
-        let mut handles = BTreeMap::new();
-        for channel in &channels {
+    fn open_pwm_at(root: &Path) -> Result<Self, String> {
+        let mut session = Self::new(root, scan_at(root));
+        for channel in &session.channels {
             let Ok(pwm) = OpenOptions::new().read(true).write(true).open(&channel.pwm) else {
                 continue;
             };
-            let enable = channel
-                .enable
-                .as_ref()
-                .and_then(|path| OpenOptions::new().read(true).write(true).open(path).ok());
-            handles.insert(
-                channel.id.clone(),
-                Handles {
-                    pwm,
-                    enable,
-                    original_pwm: linux::text(&channel.pwm).unwrap_or_default(),
-                    original_enable: channel.enable.as_ref().and_then(|path| linux::text(path)),
-                    touched: false,
+            let enable = match &channel.enable {
+                Some(path) => match OpenOptions::new().read(true).write(true).open(path) {
+                    Ok(file) => Some(file),
+                    Err(_) => continue,
                 },
-            );
+                None => None,
+            };
+            session.handles.insert(channel.id.clone(), Handles { pwm, enable, original: None });
         }
-        let uw = None;
-        let ec = if handles.is_empty() {
-            match fan_ec::Ec::open() {
-                Ok(ec) => Some(ec),
-                Err(error) => return Err(format!("{NO_PWM_HINT} EC failed: {error}")),
+        if session.handles.is_empty() {
+            return Err(NO_PWM_HINT.into());
+        }
+        Ok(session)
+    }
+
+    fn open_ec_at(root: &Path) -> Result<Self, String> {
+        let mut session = Self::new(root, scan_at(root));
+        session.ec = Some(fan_ec::Ec::open()?);
+        Ok(session)
+    }
+
+    fn recover(&mut self, mut journal: Journal, entries: Vec<Snapshot>) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for entry in entries.into_iter().rev() {
+            if let Err(error) = self.restore_snapshot(entry) {
+                errors.push(error);
             }
-        } else {
-            None
-        };
-        Ok(Session {
-            root: root.to_owned(),
-            channels,
-            handles,
-            active: None,
-            ec,
-            ec_active: None,
-            uw,
-            cached_tuxedo_duties: None,
-            tuxedo_needs_auto: false,
-            pending_tuxedo_auto: None,
-            retry_restore: false,
-            stop: false,
-        })
+        }
+        if !errors.is_empty() {
+            return Err(format!("Pending fan recovery: {}", errors.join("; ")));
+        }
+        journal.clear().map_err(|error| format!("Clear fan recovery file: {error}"))?;
+        self.journal = Some(journal);
+        Ok(())
+    }
+
+    fn restore_snapshot(&mut self, snapshot: Snapshot) -> Result<(), String> {
+        match snapshot {
+            Snapshot::Pwm { device, duty, mode } => {
+                let channel = self.channels.iter()
+                    .find(|channel| pwm_device(channel).is_ok_and(|path| path == device))
+                    .ok_or_else(|| format!("Fan device {} is unavailable", device.display()))?;
+                let handles = self.handles.get_mut(&channel.id)
+                    .ok_or_else(|| format!("Fan channel {} is not writable", channel.id))?;
+                restore_pwm(handles, duty, mode)
+            }
+            Snapshot::Ec { duty, mode } => self.restore_ec_registers(duty, mode),
+            Snapshot::Tuxedo => {
+                let fans = self.uw.as_ref().ok_or("TUXEDO fan control is unavailable")?;
+                fans.auto()?;
+                self.tuxedo_needs_auto = false;
+                self.cached_tuxedo_duties = Some(fans.read_duties());
+                Ok(())
+            }
+        }
+    }
+
+    fn save_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), String> {
+        if let Some(journal) = self.journal.as_mut() {
+            journal.record(snapshot).map_err(|error| format!("Save fan recovery state: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn finish_restore(&mut self) {
+        if !self.retry_restore && self.pending_tuxedo_auto.is_none() {
+            if let Some(journal) = self.journal.as_mut() {
+                self.retry_restore = journal.clear().is_err();
+            }
+        }
     }
 
     pub fn live_channels(&self) -> Vec<Value> {
@@ -568,7 +613,6 @@ impl Session {
             }
             fans.read_duties()
         });
-        let active = self.active.as_ref().map(|active| (active.id.as_str(), active.kind));
         self.channels
             .iter()
             .map(|channel| {
@@ -578,7 +622,8 @@ impl Session {
                 } else if let Some(raw) = number(&channel.pwm) {
                     value["duty"] = json!(percent(raw));
                 }
-                value["mode"] = json!(takeover_mode(active, &channel.id));
+                value["mode"] = json!(self.active.iter().find(|active| active.id == channel.id)
+                    .map_or("auto", |active| active.kind.name()));
                 value
             })
             .collect()
@@ -590,14 +635,14 @@ impl Session {
 
     fn report_cached(&self, note: Option<&str>, refresh_tuxedo: bool) -> Value {
         let temps = chip_temps(&self.root);
-        let active = self.active.as_ref().map(|active| {
+        let active_channels: serde_json::Map<String, Value> = self.active.iter().map(|active| {
             let channel = self
                 .channels
                 .iter()
                 .find(|channel| channel.id == active.id);
-            json!({
+            (active.id.clone(), json!({
                 "channel": active.id,
-                "kind": if active.kind == Kind::Curve { "curve" } else { "manual" },
+                "kind": active.kind.name(),
                 "duty": active.applied,
                 "source": active.source,
                 "points": active.points,
@@ -610,8 +655,9 @@ impl Session {
                         Source::Gpu => gpu_temp(&temps),
                     }),
                 "rpm": channel.and_then(|channel| channel.rpm.as_ref()).and_then(|path| number(path)),
-            })
-        });
+            }))
+        }).collect();
+        let active = self.active.last().and_then(|active| active_channels.get(&active.id));
         let ec = self.ec_active.as_ref().map(|state| {
             json!({
                 "channel": format!("ec/0x{:02X}", state.profile.duty),
@@ -634,6 +680,7 @@ impl Session {
             "cpu_temp": cpu_temp(&temps),
             "gpu_temp": gpu_temp(&temps),
             "active": active,
+            "active_channels": &active_channels,
             "ec_ready": self.ec.is_some(),
             "ec": ec,
             "note": note.unwrap_or_default(),
@@ -655,78 +702,53 @@ impl Session {
     }
 
     fn apply(&mut self, id: &str, duty: u8) -> Result<(), String> {
-        if self.is_tuxedo_channel(id) {
-            let fans = self
-                .uw
-                .as_ref()
-                .ok_or_else(|| "tuxedo_io handle closed".to_owned())?;
+        let channel = self.channels.iter().find(|channel| channel.id == id)
+            .ok_or_else(|| "Unknown fan channel".to_owned())?;
+        if let Some(index) = channel.tuxedo {
+            if self.active.is_empty() && self.pending_tuxedo_auto.is_none() {
+                self.save_snapshot(&Snapshot::Tuxedo)?;
+            }
+            let fans = self.uw.as_ref().ok_or_else(|| "tuxedo_io handle closed".to_owned())?;
             self.tuxedo_needs_auto = true;
             self.pending_tuxedo_auto = None;
-            fans.set_duty(duty)?;
+            fans.set_channel_duty(index, duty)?;
             let eff = tuxedo::percent_from_raw(tuxedo::raw_from_percent(duty));
-            self.cached_tuxedo_duties = Some((eff, eff));
+            let cached = self.cached_tuxedo_duties.get_or_insert_with(|| fans.read_duties());
+            if index == 1 {
+                cached.0 = eff;
+            } else {
+                cached.1 = eff;
+            }
             return Ok(());
         }
-        let mode = self
-            .channels
-            .iter()
-            .find(|channel| channel.id == id)
-            .map(|channel| channel.mode.clone())
-            .ok_or_else(|| "Unknown fan channel".to_owned())?;
-        let handles = self
-            .handles
-            .get_mut(id)
-            .ok_or_else(|| "Fan channel is not writable".to_owned())?;
-        if handles.original_pwm.is_empty()
-            || (handles.enable.is_some() && handles.original_enable.is_none())
-        {
-            return Err("Cannot save original fan settings".into());
+
+        let handles = self.handles.get(id).ok_or_else(|| "Fan channel is not writable".to_owned())?;
+        if handles.original.is_none() {
+            let original_duty = number(&channel.pwm).and_then(|raw| u8::try_from(raw).ok())
+                .ok_or("Cannot read original fan duty")?;
+            let original_mode = channel.enable.as_ref().map(|path| {
+                number(path).ok_or("Cannot read original fan mode")
+            }).transpose()?;
+            let device = pwm_device(channel).map_err(|error| format!("Identify fan device: {error}"))?;
+            self.save_snapshot(&Snapshot::Pwm { device, duty: original_duty, mode: original_mode })?;
+            self.handles.get_mut(id).unwrap().original = Some((original_duty, original_mode));
         }
-        // A mode change alone already requires rollback.
-        handles.touched = true;
+        let handles = self.handles.get_mut(id).unwrap();
         if let Some(enable) = handles.enable.as_mut() {
-            if mode != "manual" {
+            if handles.original.is_some_and(|(_, mode)| mode != Some(1)) {
                 put(enable, b"1").map_err(|error| format!("Failed writing pwm_enable: {error}"))?;
             }
         }
         let raw = raw_duty(duty).to_string();
-        put(&mut handles.pwm, raw.as_bytes())
-            .map_err(|error| format!("Failed writing fan PWM: {error}"))?;
-        Ok(())
+        put(&mut handles.pwm, raw.as_bytes()).map_err(|error| format!("Failed writing fan PWM: {error}"))
     }
 
     fn restore(&mut self, id: &str) -> Result<(), String> {
-        if self.is_tuxedo_channel(id) {
-            self.pending_tuxedo_auto = None;
-            if self.tuxedo_needs_auto {
-                if let Some(fans) = self.uw.as_ref() {
-                    fans.auto()?;
-                    self.tuxedo_needs_auto = false;
-                }
-            }
-            return Ok(());
+        let Some(handles) = self.handles.get_mut(id) else { return Ok(()) };
+        if let Some((duty, mode)) = handles.original {
+            restore_pwm(handles, duty, mode)?;
+            handles.original = None;
         }
-        let Some(handles) = self.handles.get_mut(id) else {
-            return Ok(());
-        };
-        if !handles.touched {
-            return Ok(());
-        }
-        // Always attempt mode restoration, even if PWM is unwritable.
-        let pwm = if handles.original_pwm.is_empty() {
-            Ok(())
-        } else {
-            put(&mut handles.pwm, handles.original_pwm.as_bytes())
-        };
-        if let (Some(enable), Some(original)) =
-            (handles.enable.as_mut(), handles.original_enable.as_deref())
-        {
-            put(enable, original.as_bytes()).map_err(|e| format!("Restore mode: {e}"))?;
-        }
-        if handles.original_enable.as_deref().map_or(true, |m| m == "1") {
-            pwm.map_err(|e| format!("Restore PWM: {e}"))?;
-        }
-        handles.touched = false;
         Ok(())
     }
 
@@ -746,7 +768,7 @@ impl Session {
         for id in ids {
             self.retry_restore |= self.restore(&id).is_err();
         }
-        self.active = None;
+        self.active.clear();
         self.pending_tuxedo_auto = None;
         if self.tuxedo_needs_auto {
             if let Some(fans) = self.uw.as_ref() {
@@ -757,6 +779,7 @@ impl Session {
         }
         self.ec_restore();
         self.retry_restore |= self.tuxedo_needs_auto;
+        self.finish_restore();
     }
 
     fn should_defer_tuxedo_auto(&self, previous_duty: Option<u8>) -> bool {
@@ -775,11 +798,12 @@ impl Session {
     }
 
     fn restore_user_auto(&mut self) -> bool {
+        self.tuxedo_needs_auto |= self.uw.is_some();
         let ids: Vec<String> = self.handles.keys().cloned().collect();
         for id in ids {
             self.retry_restore |= self.restore(&id).is_err();
         }
-        let prev_duty = self.active.take().map(|active| active.applied);
+        let prev_duty = self.active.drain(..).map(|active| active.applied).min();
         self.ec_restore();
         if self.should_defer_tuxedo_auto(prev_duty) {
             self.pending_tuxedo_auto = Some(Instant::now() + TUXEDO_AUTO_GRACE);
@@ -790,11 +814,13 @@ impl Session {
             if let Some(fans) = self.uw.as_ref() {
                 if fans.auto().is_ok() {
                     self.tuxedo_needs_auto = false;
+                    self.finish_restore();
                     return true;
                 }
             }
         }
         self.retry_restore |= self.tuxedo_needs_auto;
+        self.finish_restore();
         false
     }
 
@@ -804,7 +830,7 @@ impl Session {
             return None;
         }
         self.pending_tuxedo_auto = None;
-        if self.active.is_some() || !self.tuxedo_needs_auto {
+        if !self.active.is_empty() || !self.tuxedo_needs_auto {
             return None;
         }
         if let Some(fans) = self.uw.as_ref() {
@@ -812,7 +838,11 @@ impl Session {
                 self.tuxedo_needs_auto = false;
                 let duties = fans.read_duties();
                 self.cached_tuxedo_duties = Some(duties);
-                return Some(self.report_cached(Some("Restored BIOS/kernel automatic fan control"), false));
+                self.finish_restore();
+                let note = if self.retry_restore { "Fan recovery cleanup failed" } else {
+                    "Restored BIOS/kernel automatic fan control"
+                };
+                return Some(self.report_cached(Some(note), false));
             }
         }
         self.retry_restore = true;
@@ -835,35 +865,28 @@ impl Session {
         source: Source,
         duty: u8,
     ) -> Value {
-        self.pending_tuxedo_auto = None;
-        let already_at_duty = self.active.as_ref().is_some_and(|active| {
-            active.id == id
-                && self.effective_duty_matches(id, active.applied, duty)
-                && active.last_assert.elapsed() < KEEPALIVE
+        let duty = duty.clamp(MIN_FAN_DUTY, 100);
+        let previous = self.active.iter().position(|active| active.id == id);
+        let last_assert = previous.and_then(|index| {
+            let active = &self.active[index];
+            (self.effective_duty_matches(id, active.applied, duty)
+                && active.last_assert.elapsed() < KEEPALIVE)
+                .then_some(active.last_assert)
         });
-        if already_at_duty {
-            if let Some(active) = self.active.as_mut() {
-                active.kind = kind;
-                active.points = points;
-                active.source = source;
-                active.applied = duty;
+        let last_assert = match last_assert {
+            Some(when) => when,
+            None => {
+                if let Err(error) = self.apply(id, duty) {
+                    return self.fail_safe(&error);
+                }
+                Instant::now()
             }
-            return self.report_cached(None, false);
+        };
+        if let Some(index) = previous {
+            self.active.remove(index);
         }
-        match self.apply(id, duty) {
-            Ok(()) => {
-                self.active = Some(Active {
-                    id: id.to_owned(),
-                    points,
-                    source,
-                    kind,
-                    applied: duty,
-                    last_assert: Instant::now(),
-                });
-                self.report_cached(None, false)
-            }
-            Err(error) => self.fail_safe(&error),
-        }
+        self.active.push(Active { id: id.to_owned(), points, source, kind, applied: duty, last_assert });
+        self.report_cached(None, false)
     }
 
     fn ec_write(&mut self, profile: &fan_ec::Profile, duty: u8) -> Result<(), String> {
@@ -901,7 +924,7 @@ impl Session {
                 curve_duty(&points, temp)
             }
             Kind::Manual => duty.unwrap_or(60).min(100),
-        };
+        }.max(MIN_FAN_DUTY);
         let (original_duty, original_mode) = if let Some(state) = &self.ec_active {
             if state.profile.duty != profile.duty || state.profile.mode != profile.mode {
                 return self.report(Some("Restore EC before changing register offsets"));
@@ -915,7 +938,15 @@ impl Session {
         } else {
             return self.report(Some("EC channel is not open"));
         };
-        // Save the snapshot before either register can change.
+        if self.ec_active.is_none() {
+            let snapshot = Snapshot::Ec {
+                duty: (profile.duty, original_duty),
+                mode: profile.mode.zip(original_mode),
+            };
+            if let Err(error) = self.save_snapshot(&snapshot) {
+                return self.report(Some(&error));
+            }
+        }
         self.ec_active = Some(EcActive {
             profile: profile.clone(),
             points,
@@ -932,17 +963,18 @@ impl Session {
         self.report(None)
     }
 
+    fn restore_ec_registers(&mut self, duty: (u8, u8), mode: Option<(u8, u8)>) -> Result<(), String> {
+        let ec = self.ec.as_mut().ok_or("EC channel is not open")?;
+        let duty_result = ec.put(duty.0, duty.1);
+        let mode_result = mode.map(|(offset, original)| ec.put(offset, original)).transpose();
+        duty_result.and(mode_result.map(|_| ()))
+    }
+
     fn ec_restore(&mut self) {
         let Some(state) = self.ec_active.as_ref() else { return };
-        let Some(ec) = self.ec.as_mut() else {
-            self.retry_restore = true;
-            return;
-        };
-        let duty = ec.put(state.profile.duty, state.original_duty);
-        let mode = state.profile.mode.map(|offset| {
-            ec.put(offset, state.original_mode.unwrap_or(state.profile.auto))
-        }).transpose();
-        if duty.is_ok() && mode.is_ok() {
+        let duty = (state.profile.duty, state.original_duty);
+        let mode = state.profile.mode.zip(state.original_mode);
+        if self.restore_ec_registers(duty, mode).is_ok() {
             self.ec_active = None;
         } else {
             self.retry_restore = true;
@@ -1017,7 +1049,10 @@ impl Session {
                 Err(error) => self.report(Some(&error)),
             },
             Request::FanEcRestore => {
-                self.ec_restore();
+                if self.ec.is_some() {
+                    self.ec_restore();
+                    self.finish_restore();
+                }
                 if self.retry_restore {
                     return self.report_cached(Some("Fan restoration failed"), false);
                 }
@@ -1037,50 +1072,33 @@ impl Session {
     pub fn tick(&mut self) -> Option<Value> {
         if self.retry_restore {
             self.restore_all();
-            return None;
+            return (!self.retry_restore).then(|| self.report_cached(Some("Recovered previous fan settings"), false));
         }
         let mut update = None;
 
-        if let Some(active) = self.active.clone() {
-            match active.kind {
-                Kind::Curve => {
-                    if let Some(temp) = self.temp_for(active.source) {
-                        if let Some(next) =
-                            step_towards(active.applied, curve_duty(&active.points, temp))
-                        {
-                            if let Err(error) = self.apply(&active.id, next) {
-                                return Some(self.fail_safe(&error));
-                            }
-                            if let Some(active) = self.active.as_mut() {
-                                active.applied = next;
-                                active.last_assert = Instant::now();
-                            }
-                            update = Some(self.report_cached(None, false));
-                        } else if active.last_assert.elapsed() >= KEEPALIVE {
-                            if let Err(error) = self.apply(&active.id, active.applied) {
-                                return Some(self.fail_safe(&error));
-                            }
-                            if let Some(active) = self.active.as_mut() {
-                                active.last_assert = Instant::now();
-                            }
-                        }
-                    } else {
-                        return Some(self.fail_safe("Fan curve lost temperature reading"));
-                    }
+        let mut duty_changed = false;
+        for (index, active) in self.active.clone().into_iter().enumerate() {
+            let next = if active.kind == Kind::Curve {
+                let Some(temp) = self.temp_for(active.source) else {
+                    return Some(self.fail_safe("Fan curve lost temperature reading"));
+                };
+                let target = curve_duty(&active.points, temp).max(MIN_FAN_DUTY);
+                step_towards(active.applied, target)
+            } else {
+                None
+            };
+            if next.is_some() || active.last_assert.elapsed() >= KEEPALIVE {
+                let duty = next.unwrap_or(active.applied);
+                if let Err(error) = self.apply(&active.id, duty) {
+                    return Some(self.fail_safe(&error));
                 }
-                Kind::Manual => {
-                    // Re-assert the manual duty: the EC firmware curve takes
-                    // the fans back within a couple of seconds of a single write.
-                    if active.last_assert.elapsed() >= KEEPALIVE {
-                        if let Err(error) = self.apply(&active.id, active.applied) {
-                            return Some(self.fail_safe(&error));
-                        }
-                        if let Some(active) = self.active.as_mut() {
-                            active.last_assert = Instant::now();
-                        }
-                    }
-                }
+                self.active[index].applied = duty;
+                self.active[index].last_assert = Instant::now();
+                duty_changed |= next.is_some();
             }
+        }
+        if duty_changed {
+            update = Some(self.report_cached(None, false));
         }
 
         if let Some(state) = self.ec_active.clone() {
@@ -1088,7 +1106,7 @@ impl Session {
                 Kind::Curve => {
                     if let Some(temp) = self.temp_for(state.source) {
                         if let Some(next) =
-                            step_towards(state.applied, curve_duty(&state.points, temp))
+                            step_towards(state.applied, curve_duty(&state.points, temp).max(MIN_FAN_DUTY))
                         {
                             if let Err(error) = self.ec_write(&state.profile, next) {
                                 return Some(self.fail_safe(&error));
@@ -1225,11 +1243,6 @@ impl Session {
             }
             let _ = fs::remove_file(socket);
         }
-        let stale_pid = Path::new(PID_FILE).exists();
-        if stale_pid {
-            // Previous fan daemon exited without cleanup; restore firmware control before serving.
-            self.restore_all();
-        }
         let listener = UnixListener::bind(socket)?;
         let allowed_uid = if unsafe { libc::geteuid() } == 0 {
             std::env::var("PKEXEC_UID")
@@ -1253,7 +1266,6 @@ impl Session {
             }
         }
         let _ = fs::set_permissions(socket, fs::Permissions::from_mode(0o600));
-        let _ = fs::write(PID_FILE, std::process::id().to_string());
 
         let (sender, requests) = mpsc::channel::<(Request, Sender<Value>)>();
         let expected_uid = allowed_uid.unwrap_or_else(|| unsafe { libc::geteuid() });
@@ -1327,7 +1339,6 @@ impl Session {
         }
         self.restore_all();
         let _ = fs::remove_file(socket);
-        let _ = fs::remove_file(PID_FILE);
         Ok(())
     }
 }
@@ -1552,7 +1563,10 @@ pub fn cli_auto() -> Result<Value, String> {
         json!({"action": "fan_ec_restore"})
     };
     if UnixStream::connect(SOCKET).is_err() {
-        return Ok(json!({"ok": true, "note": "Fan daemon not running; firmware controls fans"}));
+        if !privileged_recovery_pending() {
+            return Ok(json!({"ok": true, "note": "Fan daemon not running; firmware controls fans"}));
+        }
+        ensure_daemon(&helper()?)?;
     }
     let restored = ask(&request)?;
     let _ = ask(&json!({"action": "fan_stop"}));
@@ -1614,6 +1628,15 @@ fn req_group(req: &Request) -> Option<u8> {
     }
 }
 
+fn request_channel(request: &Request) -> Option<&str> {
+    match request {
+        Request::FanCurve { channel, enabled: true, .. } | Request::FanManual { channel, .. } => {
+            Some(channel)
+        }
+        _ => None,
+    }
+}
+
 /// Collapse superseded queued requests so slow EC/WMI writes never pile up behind
 /// rapid curve edits and stall switching back to Manual or Auto (BIOS).
 fn coalesce_requests(batch: Vec<Request>) -> Vec<Request> {
@@ -1622,9 +1645,10 @@ fn coalesce_requests(batch: Vec<Request>) -> Vec<Request> {
         if matches!(req, Request::FanStop) {
             return vec![Request::FanStop];
         }
-        if matches!(req, Request::FanRestore) {
-            // FanRestore invokes restore_all(), superseding prior EC commands too.
+        if matches!(req, Request::FanRestore | Request::FanCurve { enabled: false, .. }) {
             kept.retain(|prev| !matches!(req_group(prev), Some(1 | 2 | 4)));
+        } else if let Some(channel) = request_channel(&req) {
+            kept.retain(|prev| request_channel(prev) != Some(channel));
         } else if let Some(group) = req_group(&req) {
             kept.retain(|prev| req_group(prev) != Some(group));
         }
@@ -1663,22 +1687,6 @@ mod tests {
         assert_eq!(step_towards(40, 60), Some(48));
         assert_eq!(step_towards(60, 40), Some(52));
         assert_eq!(step_towards(97, 100), Some(100));
-    }
-
-    #[test]
-    fn channel_mode_follows_session_takeover() {
-        let fan1 = "tuxedo/fan1";
-        let fan2 = "tuxedo/fan2";
-        // Untouched channels are auto (BIOS/firmware control).
-        assert_eq!(takeover_mode(None, fan1), "auto");
-        // Manual takeover marks only that channel; siblings stay auto.
-        assert_eq!(takeover_mode(Some((fan1, Kind::Manual)), fan1), "manual");
-        assert_eq!(takeover_mode(Some((fan1, Kind::Manual)), fan2), "auto");
-        // Curve takeover reports curve.
-        assert_eq!(takeover_mode(Some((fan1, Kind::Curve)), fan1), "curve");
-        assert_eq!(takeover_mode(Some((fan1, Kind::Curve)), fan2), "auto");
-        // fan_restore clears `active`, so everything falls back to auto.
-        assert_eq!(takeover_mode(None, fan2), "auto");
     }
 
     #[test]
@@ -1828,7 +1836,7 @@ mod tests {
         assert_eq!(fs::read_to_string(hwmon.join("pwm1")).unwrap().trim(), "111");
 
         // Once KEEPALIVE elapses in Curve mode at constant temp, tick() re-asserts pwm1.
-        session.active.as_mut().unwrap().last_assert = Instant::now() - KEEPALIVE - Duration::from_millis(10);
+        session.active.last_mut().unwrap().last_assert = Instant::now() - KEEPALIVE - Duration::from_millis(10);
         assert!(session.tick().is_none());
         assert_eq!(fs::read_to_string(hwmon.join("pwm1")).unwrap().trim(), raw_duty(60).to_string());
 
@@ -1851,6 +1859,84 @@ mod tests {
     }
 
     #[test]
+    fn new_session_recovers_pwm_after_original_session_is_lost() {
+        let (mut first, hw) = mock_session("reopen");
+        let journal_path = first.root.join("recovery");
+        first.journal = Some(Journal::open(&journal_path).unwrap().0);
+        let channel = "hwmon0/pwm1";
+        first.handle(Request::FanManual { channel: channel.into(), duty: 0 });
+        assert_eq!(fs::read_to_string(hw.join("pwm1_enable")).unwrap(), "1");
+        assert_eq!(fs::read_to_string(hw.join("pwm1")).unwrap(), raw_duty(MIN_FAN_DUTY).to_string());
+
+        // Discard the first session's volatile state without running its hardware cleanup.
+        drop(first.journal.take());
+        first.handles.clear();
+        drop(first);
+        OpenOptions::new().append(true).open(&journal_path).unwrap().write_all(b"{").unwrap();
+        let mut reopened = Session::open_pwm_at(hw.parent().unwrap()).unwrap();
+        let (journal, entries) = Journal::open(&journal_path).unwrap();
+        reopened.recover(journal, entries).unwrap();
+        assert_eq!(fs::read_to_string(hw.join("pwm1_enable")).unwrap(), "2");
+        assert_eq!(fs::read_to_string(hw.join("pwm1")).unwrap(), "128");
+        assert_eq!(fs::metadata(&journal_path).unwrap().len(), 0);
+        drop(reopened);
+        fs::remove_dir_all(hw.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn new_session_recovers_original_ec_registers() {
+        let (mut first, hw) = mock_session("ec-reopen");
+        let journal_path = first.root.join("recovery");
+        first.journal = Some(Journal::open(&journal_path).unwrap().0);
+        let path = hw.join("ec");
+        let mut original = [0u8; 256];
+        original[1] = 2;
+        original[2] = 77;
+        fs::write(&path, original).unwrap();
+        let open_ec = || fan_ec::Ec::mock(OpenOptions::new().read(true).write(true).open(&path).unwrap());
+        first.ec = Some(open_ec());
+        let profile: fan_ec::Profile = serde_json::from_str(r#"{"mode":1,"duty":2}"#).unwrap();
+        first.ec_take_over(profile.clone(), vec![], Source::Cpu, Some(0));
+        assert_eq!(fs::read(&path).unwrap()[2], profile.raw(MIN_FAN_DUTY));
+        first.ec_take_over(profile, vec![], Source::Cpu, Some(60));
+        assert_ne!(fs::read(&path).unwrap(), original);
+        drop(first.journal.take());
+        first.ec_active = None;
+        drop(first);
+        let (journal, entries) = Journal::open(&journal_path).unwrap();
+        let mut reopened = Session::new(hw.parent().unwrap(), Vec::new());
+        reopened.ec = Some(open_ec());
+        reopened.recover(journal, entries).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        drop(reopened);
+        fs::remove_dir_all(hw.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn queued_fan_updates_keep_both_channels_independent() {
+        let (session, hw) = mock_session("both");
+        drop(session);
+        fs::write(hw.join("pwm2"), "140").unwrap();
+        fs::write(hw.join("pwm2_enable"), "2").unwrap();
+        let mut session = Session::open_pwm_at(hw.parent().unwrap()).unwrap();
+        for req in coalesce_requests(vec![
+            Request::FanManual { channel: "hwmon0/pwm1".into(), duty: 35 },
+            Request::FanManual { channel: "hwmon0/pwm2".into(), duty: 55 },
+        ]) {
+            session.handle(req);
+        }
+        let status = session.report(None);
+        assert_eq!(status["active_channels"]["hwmon0/pwm1"]["duty"], 35);
+        assert_eq!(status["active_channels"]["hwmon0/pwm2"]["duty"], 55);
+        session.handle(Request::FanManual { channel: "hwmon0/pwm1".into(), duty: 65 });
+        assert_eq!(fs::read_to_string(hw.join("pwm2")).unwrap(), raw_duty(55).to_string());
+        session.restore_all();
+        assert_eq!(fs::read_to_string(hw.join("pwm2")).unwrap(), "140");
+        drop(session);
+        fs::remove_dir_all(hw.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn sensor_loss_restores_pwm_even_with_unrelated_sensor() {
         let (mut session, hw) = mock_session("lost");
         session.handle(Request::FanCurve {
@@ -1859,14 +1945,14 @@ mod tests {
             source: Source::Cpu,
             enabled: true,
         });
-        assert!(session.active.is_some());
+        assert!(!session.active.is_empty());
         fs::remove_file(hw.join("temp1_input")).unwrap();
         let disk = session.root.join("hwmon1");
         fs::create_dir(&disk).unwrap();
         fs::write(disk.join("name"), "nvme").unwrap();
         fs::write(disk.join("temp1_input"), "40000").unwrap();
         assert!(session.tick().is_some());
-        assert!(session.active.is_none());
+        assert!(session.active.is_empty());
         assert_eq!(fs::read_to_string(hw.join("pwm1_enable")).unwrap(), "2");
         assert_eq!(fs::read_to_string(hw.join("pwm1")).unwrap(), "128");
         fs::remove_dir_all(&session.root).unwrap();
@@ -1879,8 +1965,8 @@ mod tests {
         session.handles.get_mut(id).unwrap().pwm = File::open(hw.join("pwm1")).unwrap();
         session.handle(Request::FanManual { channel: id.into(), duty: 40 });
         assert_eq!(fs::read_to_string(hw.join("pwm1_enable")).unwrap(), "2");
-        assert!(!session.handles[id].touched);
-        assert!(session.active.is_none());
+        assert!(session.handles[id].original.is_none());
+        assert!(session.active.is_empty());
         fs::remove_dir_all(&session.root).unwrap();
     }
 

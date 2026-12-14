@@ -18,11 +18,10 @@ const RAW_MIN: i32 = 50;
 
 /// 0..100% -> driver raw 0..200 value (rounded).
 ///
-/// Driver semantics: below 12.5% (< raw 25) the EC stops the fan, and any
-/// non-zero value below the 25% floor (raw 50) is raised to that floor.
+/// Keep manual and curve writes at or above the lowest running duty.
 pub fn raw_from_percent(percent: u8) -> i32 {
     let raw = (i32::from(percent.min(100)) * RAW_MAX + 50) / 100;
-    if raw < 25 { 0 } else if raw < RAW_MIN { RAW_MIN } else { raw }
+    raw.max(RAW_MIN)
 }
 
 /// Driver raw 0..200 value -> 0..100% (rounded, clamped).
@@ -146,7 +145,7 @@ impl Fans {
         match channel {
             1 => self.set(W_UW_FANSPEED, raw),
             2 => self.set(W_UW_FANSPEED2, raw),
-            _ => self.set_duty(duty),
+            _ => Err(format!("Unknown TUXEDO fan channel {channel}")),
         }
     }
 
@@ -164,8 +163,8 @@ mod tests {
     #[test]
     fn raw_percent_scale_is_0_to_200() {
         // Percent -> raw doubles, with the driver's stop/lowest-speed floors.
-        assert_eq!(raw_from_percent(0), 0);
-        assert_eq!(raw_from_percent(12), 0); // below 12.5% stops the fan
+        assert_eq!(raw_from_percent(0), RAW_MIN);
+        assert_eq!(raw_from_percent(12), RAW_MIN);
         assert_eq!(raw_from_percent(13), RAW_MIN); // raised to the 25% floor
         assert_eq!(raw_from_percent(24), RAW_MIN);
         assert_eq!(raw_from_percent(25), 50);

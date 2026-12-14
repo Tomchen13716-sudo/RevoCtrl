@@ -289,7 +289,7 @@ void CompactView::build() {
             if (act_.notify_draft_changed) act_.notify_draft_changed();
         });
 
-        slider_fan_duty_ = card->body()->add<CapsuleSlider>(pal, i18n_->t("Manual"), 0.0, 100.0, 1.0, CapsuleTone::Cyan);
+        slider_fan_duty_ = card->body()->add<CapsuleSlider>(pal, i18n_->t("Manual"), AppState::min_fan_duty, 100.0, 1.0, CapsuleTone::Cyan);
         slider_fan_duty_->set_value(50.0, false);
         slider_fan_duty_->set_value_text("50%");
         slider_fan_duty_->set_on_change([this](double v) {
@@ -775,9 +775,7 @@ void CompactView::refresh() {
     // Fan
     std::string fmode = state_->fan_mode.empty() ? "auto" : state_->fan_mode;
     seg_fan_mode_->set_active(fmode, false);
-    const auto& active_fan = state_->fan["active"];
-    int live_duty = active_fan.is_obj() ? static_cast<int>(active_fan["duty"].as_int(50))
-        : (!state_->fan["channels"].as_arr().empty() ? static_cast<int>(state_->fan["channels"].as_arr()[0]["duty"].as_int(50)) : 50);
+    int live_duty = state_->live_fan_duty();
     int fduty = (fmode == "manual") ? state_->fan_manual_duty : live_duty;
     std::snprintf(buf, sizeof(buf), "%s · %d%%", fmode.c_str(), fduty);
     pill_fan_->set_pill(buf, fmode == "auto" ? PillKind::Muted : PillKind::Good);
