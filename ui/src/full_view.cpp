@@ -112,7 +112,11 @@ void FullView::build() {
     });
     btn_diff_apply_ = diff_bar_->add<Button>(pal, i18n_->t("Apply Tuning (Root)"), ButtonVariant::Primary);
     btn_diff_apply_->set_on_click([this]() {
-        if (act_.apply_tuning) act_.apply_tuning(true);
+        if (!state_->pending_tuning_diffs().empty()) {
+            if (act_.apply_tuning) act_.apply_tuning(true);
+        } else if (!state_->tuning_error.empty() && act_.ensure_tuning) {
+            act_.ensure_tuning();
+        }
     });
 
     scroll_ = outer_->add<ScrollView>(pal);
@@ -1278,20 +1282,26 @@ void FullView::build() {
 void FullView::refresh_diff_bar() {
     auto diffs = state_->pending_tuning_diffs();
     bool busy = state_->tuning_busy;
-    diff_bar_->set_visible(!diffs.empty() || busy);
-    if (!diffs.empty()) {
+    bool has_err = !state_->tuning_error.empty();
+    diff_bar_->set_visible(!diffs.empty() || busy || has_err);
+    if (busy) {
+        lbl_diff_->clear_color();
+        lbl_diff_->set_text(i18n_->t("Applying..."));
+    } else if (has_err) {
+        lbl_diff_->set_color(theme_->palette().danger_rgba);
+        lbl_diff_->set_text(state_->tuning_error);
+    } else if (!diffs.empty()) {
+        lbl_diff_->clear_color();
         std::string text;
         for (size_t i = 0; i < diffs.size(); ++i) {
             if (i) text += ", ";
             text += diffs[i];
         }
         lbl_diff_->set_text(text);
-    } else if (busy) {
-        lbl_diff_->set_text(i18n_->t("Applying..."));
     }
-    if (btn_diff_disc_) btn_diff_disc_->set_enabled(!busy);
+    if (btn_diff_disc_) btn_diff_disc_->set_enabled(!busy && (!diffs.empty() || has_err));
     if (btn_diff_apply_) {
-        btn_diff_apply_->set_enabled(!busy && !diffs.empty());
+        btn_diff_apply_->set_enabled(!busy && (!diffs.empty() || has_err));
         btn_diff_apply_->set_label(i18n_->t(busy ? "Applying..." : "Apply Tuning (Root)"));
     }
     if (btn_gpu_apply_) {

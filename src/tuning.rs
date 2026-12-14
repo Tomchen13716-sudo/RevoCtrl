@@ -541,6 +541,8 @@ pub struct Request {
     pub power: PowerRequest,
     pub gpu: GpuRequest,
     pub smu: SmuRequest,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify: bool,
 }
 
 fn write_node(path: &Path, value: &str) -> Result<String, String> {
@@ -958,26 +960,337 @@ fn stop_power_governor() -> bool {
     true
 }
 
-fn gpu_power_limits(index: &str) -> (f64, f64) {
+struct GpuPowerProfile {
+    min_w: f64,
+    max_w: f64,
+    default_w: f64,
+    enforced_w: f64,
+}
+
+fn parse_gpu_power_profile(output: &str) -> Option<GpuPowerProfile> {
+    let mut cells = output.split(',').map(str::trim);
+    let parse = |cell: Option<&str>| {
+        cell.and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+    };
+    let min_w = parse(cells.next())?;
+    let max_w = parse(cells.next()).filter(|v| *v > min_w)?;
+    let default_w = parse(cells.next()).unwrap_or(95.0).clamp(min_w, max_w);
+    let enforced_w = parse(cells.next()).unwrap_or(default_w).clamp(min_w, max_w);
+    Some(GpuPowerProfile {
+        min_w,
+        max_w,
+        default_w,
+        enforced_w,
+    })
+}
+
+fn try_gpu_power_profile(index: &str) -> Result<GpuPowerProfile, String> {
     let output = nvidia(&[
         "-i",
         index,
-        "--query-gpu=power.min_limit,power.max_limit",
+        "--query-gpu=power.min_limit,power.max_limit,power.default_limit,enforced.power.limit",
         "--format=csv,noheader,nounits",
-    ])
-    .unwrap_or_default();
-    let mut cells = output.split(',').map(str::trim);
-    let min = cells
-        .next()
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .unwrap_or(5.0);
-    let max = cells
-        .next()
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value > min)
-        .unwrap_or(175.0);
-    (min, max)
+    ])?;
+    parse_gpu_power_profile(&output)
+        .ok_or_else(|| format!("Unexpected GPU power profile from nvidia-smi: {output}"))
+}
+
+fn gpu_power_profile(index: &str) -> GpuPowerProfile {
+    try_gpu_power_profile(index).unwrap_or(GpuPowerProfile {
+        min_w: 5.0,
+        max_w: 175.0,
+        default_w: 95.0,
+        enforced_w: 95.0,
+    })
+}
+
+fn gpu_power_limits(index: &str) -> (f64, f64) {
+    let profile = gpu_power_profile(index);
+    (profile.min_w, profile.max_w)
+}
+
+const ACPI_CALL_PATH: &str = "/proc/acpi/call";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UniwillPowerPlan {
+    ctgp_w: u8,
+    db_w: u8,
+    enable_db: bool,
+    expected_enforced_w: u16,
+}
+
+fn plan_uniwill_ctgp_db(
+    target_w: f64,
+    base_w: f64,
+    enforced_w: f64,
+    max_ctgp_w: u8,
+    max_db_w: u8,
+) -> UniwillPowerPlan {
+    let ctgp_cap_w = base_w + f64::from(max_ctgp_w);
+    let hw_max_w = ctgp_cap_w + f64::from(max_db_w);
+    let clamped = target_w.clamp(1.0, hw_max_w);
+    if clamped <= base_w + 0.5 {
+        // Snapping PWBT to +1 W forces NVIDIA NVPCF/RM down from 150/175 W in <1s; governor holds <= base_w.
+        let ctgp_w = if enforced_w > base_w + 1.5 { 1 } else { 0 };
+        UniwillPowerPlan {
+            ctgp_w,
+            db_w: 0,
+            enable_db: false,
+            expected_enforced_w: (base_w + f64::from(ctgp_w)).round() as u16,
+        }
+    } else if clamped <= ctgp_cap_w + 0.5 || max_db_w == 0 {
+        let ctgp_w = ((clamped - base_w).round() as i64).clamp(1, i64::from(max_ctgp_w)) as u8;
+        UniwillPowerPlan {
+            ctgp_w,
+            db_w: 0,
+            enable_db: false,
+            expected_enforced_w: (base_w + f64::from(ctgp_w)).round() as u16,
+        }
+    } else {
+        // Any target above pure cTGP ceiling enables full Dynamic Boost (e.g. 175 W);
+        // values below full max (e.g. 160 W) are held cleanly by the clock governor.
+        UniwillPowerPlan {
+            ctgp_w: max_ctgp_w,
+            db_w: max_db_w,
+            enable_db: true,
+            expected_enforced_w: hw_max_w.round() as u16,
+        }
+    }
+}
+
+fn is_mechrevo_host() -> bool {
+    ["sys_vendor", "board_vendor"].iter().any(|field| {
+        linux::text(Path::new("/sys/class/dmi/id").join(field))
+            .is_some_and(|v| v.to_ascii_uppercase().contains("MECHREVO"))
+    })
+}
+
+fn acpi_call_raw(expr: &str) -> Result<String, String> {
+    if !Path::new(ACPI_CALL_PATH).exists() {
+        let modprobe = linux::find_bin("modprobe", &["/usr/sbin", "/sbin", "/usr/bin", "/bin"], false)
+            .ok_or_else(|| "modprobe not found for acpi_call".to_owned())?;
+        let status = Command::new(modprobe)
+            .arg("acpi_call")
+            .status()
+            .map_err(|error| format!("modprobe acpi_call failed: {error}"))?;
+        if !status.success() || !Path::new(ACPI_CALL_PATH).exists() {
+            return Err("acpi_call module unavailable".to_owned());
+        }
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(ACPI_CALL_PATH)
+        .map_err(|error| format!("{ACPI_CALL_PATH}: {error}"))?;
+    file.write_all(expr.as_bytes())
+        .map_err(|error| format!("{ACPI_CALL_PATH}: {error}"))?;
+    file.flush().ok();
+    drop(file);
+    let raw = fs::read(ACPI_CALL_PATH).map_err(|error| format!("{ACPI_CALL_PATH}: {error}"))?;
+    let trimmed = String::from_utf8_lossy(&raw)
+        .trim_matches(|ch: char| ch == '\0' || ch.is_whitespace())
+        .to_owned();
+    if trimmed.starts_with("Error") || trimmed.eq_ignore_ascii_case("not called") {
+        return Err(format!("ACPI call `{expr}` failed: {trimmed}"));
+    }
+    Ok(trimmed)
+}
+
+fn acpi_call_int(expr: &str) -> Result<u64, String> {
+    let out = acpi_call_raw(expr)?;
+    if let Some(hex) = out.strip_prefix("0x").or_else(|| out.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+    } else {
+        out.parse::<u64>()
+    }
+    .map_err(|_| format!("Unexpected ACPI integer from `{expr}`: {out}"))
+}
+
+fn resolve_uniwill_caps(
+    gfid: u64,
+    ctva: u64,
+    dbct: u64,
+    mxdb: u64,
+    default_w: f64,
+    max_w: f64,
+) -> Result<Option<(u8, u8)>, String> {
+    let (max_ctgp_w, max_db_w) = if (1..=100).contains(&ctva) && dbct == 0xff && mxdb <= 50 {
+        (ctva as u8, mxdb as u8)
+    } else if ctva == 0 && dbct == 0 && mxdb == 0 && gfid != 0 {
+        // Cold Linux boot leaves EC 0x0744..0x0746 unpopulated until Control Center writes them.
+        let headroom = (max_w - default_w).round();
+        if !(1.0..=150.0).contains(&headroom) {
+            return Ok(None);
+        }
+        let headroom_u16 = headroom as u16;
+        let db = if headroom_u16 >= 25 { 25u8 } else { 0u8 };
+        let ctgp = (headroom_u16 - u16::from(db)).min(100) as u8;
+        (ctgp, db)
+    } else {
+        return Err(format!(
+            "Unexpected Uniwill EC limits: GFID=0x{gfid:02x} CTVA=0x{ctva:02x} DBCT=0x{dbct:02x} MXDB=0x{mxdb:02x}"
+        ));
+    };
+    if default_w + f64::from(max_ctgp_w) + f64::from(max_db_w) > max_w + 1.0 {
+        return Err(format!(
+            "Uniwill limits exceed GPU max: default={default_w} ctgp={max_ctgp_w} db={max_db_w} max={max_w}"
+        ));
+    }
+    Ok(Some((max_ctgp_w, max_db_w)))
+}
+
+struct UniwillCapsState {
+    max_ctgp_w: u8,
+    max_db_w: u8,
+    ctva: u64,
+    dbct: u64,
+    mxdb: u64,
+}
+
+fn read_uniwill_caps(profile: &GpuPowerProfile) -> Result<Option<UniwillCapsState>, String> {
+    if !is_mechrevo_host() {
+        return Ok(None);
+    }
+    let gfid = match acpi_call_int("\\_SB.INOU.ECRR 0x07D2") {
+        Ok(value) => value,
+        Err(err) if err.contains("AE_NOT_FOUND") => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let ctva = acpi_call_int("\\_SB.INOU.ECRR 0x0744")?;
+    let dbct = acpi_call_int("\\_SB.INOU.ECRR 0x0745")?;
+    let mxdb = acpi_call_int("\\_SB.INOU.ECRR 0x0746")?;
+    let Some((max_ctgp_w, max_db_w)) =
+        resolve_uniwill_caps(gfid, ctva, dbct, mxdb, profile.default_w, profile.max_w)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(UniwillCapsState {
+        max_ctgp_w,
+        max_db_w,
+        ctva,
+        dbct,
+        mxdb,
+    }))
+}
+
+fn ensure_uniwill_ec_caps(caps: &UniwillCapsState) -> Result<(), String> {
+    if caps.ctva == u64::from(caps.max_ctgp_w)
+        && caps.dbct == 0xff
+        && caps.mxdb == u64::from(caps.max_db_w)
+    {
+        return Ok(());
+    }
+    acpi_call_raw(&format!("\\_SB.INOU.ECRW 0x0744 0x{:02x}", caps.max_ctgp_w))?;
+    acpi_call_raw("\\_SB.INOU.ECRW 0x0745 0xff")?;
+    acpi_call_raw(&format!("\\_SB.INOU.ECRW 0x0746 0x{:02x}", caps.max_db_w))?;
+    let rb_ctva = acpi_call_int("\\_SB.INOU.ECRR 0x0744")?;
+    let rb_dbct = acpi_call_int("\\_SB.INOU.ECRR 0x0745")?;
+    let rb_mxdb = acpi_call_int("\\_SB.INOU.ECRR 0x0746")?;
+    if rb_ctva != u64::from(caps.max_ctgp_w)
+        || rb_dbct != 0xff
+        || rb_mxdb != u64::from(caps.max_db_w)
+    {
+        return Err(format!(
+            "Uniwill EC rejected GPU cap init: wrote 0x{:02x}/0xff/0x{:02x}, read 0x{rb_ctva:02x}/0x{rb_dbct:02x}/0x{rb_mxdb:02x}",
+            caps.max_ctgp_w, caps.max_db_w
+        ));
+    }
+    Ok(())
+}
+
+fn try_unlock_uniwill_gpu_power(index: &str, target_w: f64, profile: &GpuPowerProfile) -> Result<Option<f64>, String> {
+    let Some(caps) = read_uniwill_caps(profile)? else {
+        return Ok(None);
+    };
+    let cur_acbt = acpi_call_int("\\_SB.NPCF.ACBT")?;
+    let cur_dbac = acpi_call_int("\\_SB.NPCF.DBAC")?;
+    let cur_0743 = acpi_call_int("\\_SB.INOU.ECRR 0x0743")?;
+
+    let plan = plan_uniwill_ctgp_db(
+        target_w,
+        profile.default_w,
+        profile.enforced_w,
+        caps.max_ctgp_w,
+        caps.max_db_w,
+    );
+    let wanted_acbt = u64::from(plan.ctgp_w) * 8;
+    ensure_uniwill_ec_caps(&caps)?;
+    if plan.enable_db {
+        acpi_call_raw(&format!("\\_SB.INOU.PWBT 0x{wanted_acbt:x}"))?;
+        acpi_call_raw("\\_SB.INOU.ECRW 0x0743 0x07")?;
+        acpi_call_raw(&format!("\\_SB.INOU.ECRW 0x07D5 0x{:02x}", plan.db_w))?;
+        acpi_call_raw(&format!("\\_SB.INOU.PWDB 0x{:x}", u64::from(plan.db_w) * 8))?;
+        acpi_call_raw("\\_SB.PCI0.SBRG.EC0._Q84")?;
+    } else {
+        if cur_dbac == 0 || cur_0743 != 0x02 || profile.enforced_w > profile.default_w + f64::from(caps.max_ctgp_w) + 0.5 {
+            acpi_call_raw("\\_SB.INOU.ECRW 0x0743 0x02")?;
+            acpi_call_raw("\\_SB.INOU.ECRW 0x07D5 0x00")?;
+            acpi_call_raw("\\_SB.INOU.PWDB 0x28")?;
+            acpi_call_raw("\\_SB.INOU.PWDB 0x0")?;
+            acpi_call_raw("\\_SB.INOU.ECRW 0x07C4 0x20")?;
+        }
+        // Only call PWBT (not ECRW 0x0788 CTWA) so EC does not re-sync 0x0788 back to CTVA (55 W) 1s later.
+        if plan.ctgp_w > 0 || cur_acbt != wanted_acbt {
+            acpi_call_raw(&format!("\\_SB.INOU.PWBT 0x{wanted_acbt:x}"))?;
+        }
+    }
+
+    let expected = f64::from(plan.expected_enforced_w);
+    let mut latest = gpu_power_profile(index).enforced_w;
+    for attempt in 0..20 {
+        if (latest - expected).abs() <= 0.5 || (plan.enable_db && latest >= expected - 0.5) {
+            break;
+        }
+        if attempt == 5 && !plan.enable_db {
+            let _ = acpi_call_raw(&format!("\\_SB.INOU.PWBT 0x{wanted_acbt:x}"));
+        }
+        thread::sleep(Duration::from_millis(100));
+        latest = gpu_power_profile(index).enforced_w;
+    }
+    Ok(Some(latest))
+}
+
+fn prepare_uniwill_gpu_power(index: &str, profile: &GpuPowerProfile) -> Result<Option<String>, String> {
+    let Some(caps) = read_uniwill_caps(profile)? else {
+        return Ok(None);
+    };
+    ensure_uniwill_ec_caps(&caps)?;
+    if profile.max_w > profile.default_w + 1.0 && profile.enforced_w <= profile.default_w + 1.0 {
+        let prev_acbt = acpi_call_int("\\_SB.NPCF.ACBT")?;
+        acpi_call_raw("\\_SB.INOU.PWBT 0x8")?;
+        let mut raised = false;
+        let mut latest = profile.enforced_w;
+        for _ in 0..15 {
+            latest = try_gpu_power_profile(index)?.enforced_w;
+            if latest >= profile.default_w + 0.5 {
+                raised = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let restore_res = acpi_call_raw(&format!("\\_SB.INOU.PWBT 0x{prev_acbt:x}"));
+        if prev_acbt == 0 {
+            for _ in 0..12 {
+                if try_gpu_power_profile(index)
+                    .map(|p| p.enforced_w <= profile.default_w + 0.5)
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        restore_res?;
+        if !raised {
+            return Err(format!(
+                "GPU firmware ceiling stayed at {latest:.0} W during startup unlock verification"
+            ));
+        }
+    }
+    Ok(Some(format!(
+        "Uniwill GPU power unlocked ({:.0}-{:.0} W)",
+        profile.min_w, profile.max_w
+    )))
 }
 
 fn gpu_power_sample(index: &str) -> Option<(f64, u64, u64)> {
@@ -1268,9 +1581,9 @@ fn sync_governor_or_restore_clocks(
     touched_mem: bool,
 ) -> Result<(), String> {
     if let Some(target) = gpu_power_target() {
-        let (min_w, max_w) = gpu_power_limits(index);
-        let clamped = target.clamp(min_w.max(1.0), max_w.max(min_w.max(1.0)));
-        if clamped < max_w - 0.5 {
+        let profile = gpu_power_profile(index);
+        let clamped = target.clamp(profile.min_w.max(1.0), profile.max_w.max(profile.min_w.max(1.0)));
+        if clamped < profile.enforced_w - 0.5 {
             spawn_power_governor(index)?;
             return Ok(());
         }
@@ -1318,7 +1631,10 @@ fn apply_gpu(request: &GpuRequest, report: &mut Report) {
         let norm = pair.normalized();
         let window = format!("{},{}", norm.min, norm.max);
         if apply_nvidia_call(&index_str, label, &[flag, &window], report) {
-            let _ = write_runtime_file(&target_path, &window);
+            if let Err(err) = write_runtime_file(&target_path, &window) {
+                report.record(label, Err(err));
+                return false;
+            }
             return true;
         }
         false
@@ -1346,19 +1662,83 @@ fn apply_gpu(request: &GpuRequest, report: &mut Report) {
             }
         };
         if unsupported {
-            let (min_w, max_w) = gpu_power_limits(&index_str);
-            let clamped = watts.clamp(min_w.max(1.0), max_w.max(min_w.max(1.0)));
-            match write_runtime_file(&gpu_power_target_path(), &format!("{clamped:.1}")) {
-                Ok(()) => {
-                    used_sw_governor = true;
-                    let note = if clamped < max_w - 0.5 {
-                        format!("Firmware refuses the NVML power limit; regulating clocks to hold {clamped:.0} W")
-                    } else {
-                        format!("Recorded {clamped:.0} W ceiling (firmware max {max_w:.0} W; governor idle)")
-                    };
-                    report.record(label, Ok(note));
+            let restore_if_governed = || {
+                if was_governed {
+                    if !touched_clocks {
+                        restore_gpu_clock_window(&index_str);
+                    }
+                    if !touched_mem {
+                        restore_gpu_mem_clock_window(&index_str);
+                    }
                 }
-                Err(err) => report.record(label, Err(err)),
+            };
+            let profile = match try_gpu_power_profile(&index_str) {
+                Ok(profile) => profile,
+                Err(err) => {
+                    report.record(label, Err(err));
+                    restore_if_governed();
+                    return;
+                }
+            };
+            let clamped = watts.clamp(profile.min_w.max(1.0), profile.max_w.max(profile.min_w.max(1.0)));
+            match try_unlock_uniwill_gpu_power(&index_str, clamped, &profile) {
+                Ok(Some(enforced)) => {
+                    if clamped > enforced + 1.0 {
+                        report.record(
+                            label,
+                            Err(format!(
+                                "Firmware power ceiling stayed at {enforced:.0} W (target {clamped:.0} W)"
+                            )),
+                        );
+                        restore_if_governed();
+                        return;
+                    }
+                    match write_runtime_file(&gpu_power_target_path(), &format!("{clamped:.1}")) {
+                        Ok(()) => {
+                            used_sw_governor = true;
+                            let note = if clamped < enforced - 0.5 {
+                                format!(
+                                    "Firmware ceiling {enforced:.0} W; regulating clocks to hold {clamped:.0} W"
+                                )
+                            } else {
+                                format!(
+                                    "Firmware ceiling set to {enforced:.0} W (target {clamped:.0} W; governor idle)"
+                                )
+                            };
+                            report.record(label, Ok(note));
+                        }
+                        Err(err) => report.record(label, Err(err)),
+                    }
+                }
+                Ok(None) => {
+                    if clamped > profile.enforced_w + 1.0 {
+                        report.record(
+                            label,
+                            Err(format!(
+                                "GPU driver does not support -pl and firmware ceiling is locked at {:.0} W (target {clamped:.0} W)",
+                                profile.enforced_w
+                            )),
+                        );
+                        restore_if_governed();
+                        return;
+                    }
+                    match write_runtime_file(&gpu_power_target_path(), &format!("{clamped:.1}")) {
+                        Ok(()) => {
+                            used_sw_governor = true;
+                            let note = format!(
+                                "Firmware ceiling {:.0} W; regulating clocks to hold {clamped:.0} W",
+                                profile.enforced_w
+                            );
+                            report.record(label, Ok(note));
+                        }
+                        Err(err) => report.record(label, Err(err)),
+                    }
+                }
+                Err(err) => {
+                    report.record(label, Err(err));
+                    restore_if_governed();
+                    return;
+                }
             }
         } else {
             match pl_res {
@@ -1469,12 +1849,85 @@ fn apply_smu(request: &SmuRequest, report: &mut Report) {
     report.record("smu/ryzenadj", run_tool(&program, &flags));
 }
 
+fn verify_tuning_modifiable(request: &Request, report: &mut Report) {
+    if request.cpu.policies.is_empty() {
+        if let Some(dir) = linux::entries(&sys(CPU_FREQ_DIR))
+            .into_iter()
+            .find(|p| p.is_dir() && linux::name(p).starts_with("policy"))
+        {
+            let probe = ["scaling_max_freq", "scaling_governor"]
+                .into_iter()
+                .map(|node| dir.join(node))
+                .find(|path| path.is_file());
+            if let Some(path) = probe {
+                match OpenOptions::new().write(true).open(&path) {
+                    Ok(_) => report.record("cpu/verify", Ok("CPU cpufreq writable".to_owned())),
+                    Err(err) => report.record("cpu/verify", Err(format!("{}: {err}", path.display()))),
+                }
+            }
+        }
+    }
+
+    let has_nvidia = request.gpu.index.is_some()
+        || !linux::entries(Path::new("/proc/driver/nvidia/gpus")).is_empty()
+        || crate::telemetry::nvidia_runtime_status() != crate::telemetry::GpuRuntime::NotDetected;
+    if has_nvidia && request.gpu.power_limit_w.is_none() {
+        let index_str = request.gpu.index.unwrap_or(0).to_string();
+        let profile = match try_gpu_power_profile(&index_str) {
+            Ok(profile) => profile,
+            Err(err) => {
+                report.record("gpu/power-limit", Err(err));
+                return;
+            }
+        };
+        let target_w = profile.enforced_w.clamp(profile.min_w.max(1.0), profile.max_w);
+        let pl_res = nvidia(&["-i", &index_str, "-pl", &format!("{target_w:.0}")]);
+        let unsupported = match &pl_res {
+            Ok(text) | Err(text) => {
+                let lowered = text.to_lowercase();
+                lowered.contains("not supported") || lowered.contains("not permitted")
+            }
+        };
+        if unsupported {
+            match prepare_uniwill_gpu_power(&index_str, &profile) {
+                Ok(Some(note)) => report.record("gpu/verify", Ok(note)),
+                Ok(None) => {
+                    if is_mechrevo_host() && profile.max_w > profile.default_w + 1.0 {
+                        report.record(
+                            "gpu/power-limit",
+                            Err("Uniwill firmware GPU power unlock unavailable (GFID=0 or unsupported headroom)".to_owned()),
+                        );
+                    } else if let Err(err) = nvidia(&[
+                        "-i",
+                        &index_str,
+                        "--query-gpu=clocks.max.sm",
+                        "--format=csv,noheader,nounits",
+                    ]) {
+                        report.record("gpu/verify", Err(err));
+                    } else {
+                        report.record("gpu/verify", Ok("GPU clock control ready".to_owned()));
+                    }
+                }
+                Err(err) => report.record("gpu/power-limit", Err(err)),
+            }
+        } else {
+            match pl_res {
+                Ok(out) => report.record("gpu/verify", Ok(out)),
+                Err(err) => report.record("gpu/power-limit", Err(err)),
+            }
+        }
+    }
+}
+
 pub fn apply(request: &Request) -> Value {
     let mut report = Report { items: Vec::new() };
     apply_cpu(&request.cpu, &mut report);
     apply_power(&request.power, &mut report);
     apply_smu(&request.smu, &mut report);
     apply_gpu(&request.gpu, &mut report);
+    if request.verify {
+        verify_tuning_modifiable(request, &mut report);
+    }
     let failed = report
         .items
         .iter()
@@ -1892,8 +2345,9 @@ pub fn delete_preset(id: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        gpu_caps_for, gpu_row, next_clock_cap, read_clock_target, run_tool, run_tool_timeout,
-        write_runtime_file, ClockPair, GPU_CLOCK_FLOOR_MHZ,
+        gpu_caps_for, gpu_row, next_clock_cap, parse_gpu_power_profile, plan_uniwill_ctgp_db,
+        read_clock_target, resolve_uniwill_caps, run_tool, run_tool_timeout, write_runtime_file,
+        ClockPair, Request, UniwillPowerPlan, GPU_CLOCK_FLOOR_MHZ,
     };
     use crate::telemetry::GpuRuntime;
 
@@ -1978,5 +2432,90 @@ mod tests {
             Some(ClockPair { min: 1900, max: 2800 })
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uniwill_caps_handles_cold_boot_and_initialized_ec() {
+        assert_eq!(resolve_uniwill_caps(0x1b, 0x37, 0xff, 0x19, 95.0, 175.0), Ok(Some((55, 25))));
+        assert_eq!(resolve_uniwill_caps(0x1b, 0, 0, 0, 95.0, 175.0), Ok(Some((55, 25))));
+        assert!(resolve_uniwill_caps(0x1b, 0x37, 0x00, 0x19, 95.0, 175.0).is_err());
+        assert_eq!(resolve_uniwill_caps(0, 0, 0, 0, 95.0, 175.0).is_err(), true);
+    }
+
+    #[test]
+    fn uniwill_ctgp_db_plan_covers_5_to_175w() {
+        // Stock 95W -> below base uses governor without raising EC cTGP/DB.
+        assert_eq!(
+            plan_uniwill_ctgp_db(5.0, 95.0, 95.0, 55, 25),
+            UniwillPowerPlan {
+                ctgp_w: 0,
+                db_w: 0,
+                enable_db: false,
+                expected_enforced_w: 95,
+            }
+        );
+        // Dropping from unlocked 175W to <=95W snaps cTGP to +1W (96W) for fast <1s settle.
+        assert_eq!(
+            plan_uniwill_ctgp_db(60.0, 95.0, 175.0, 55, 25),
+            UniwillPowerPlan {
+                ctgp_w: 1,
+                db_w: 0,
+                enable_db: false,
+                expected_enforced_w: 96,
+            }
+        );
+        // 96..=150W uses pure cTGP offset without Dynamic Boost.
+        assert_eq!(
+            plan_uniwill_ctgp_db(130.0, 95.0, 95.0, 55, 25),
+            UniwillPowerPlan {
+                ctgp_w: 35,
+                db_w: 0,
+                enable_db: false,
+                expected_enforced_w: 130,
+            }
+        );
+        assert_eq!(
+            plan_uniwill_ctgp_db(150.0, 95.0, 130.0, 55, 25),
+            UniwillPowerPlan {
+                ctgp_w: 55,
+                db_w: 0,
+                enable_db: false,
+                expected_enforced_w: 150,
+            }
+        );
+        // 151..=175W uses max cTGP (55W) + full Dynamic Boost (25W -> 175W), with governor holding <175W.
+        assert_eq!(
+            plan_uniwill_ctgp_db(160.0, 95.0, 150.0, 55, 25),
+            UniwillPowerPlan {
+                ctgp_w: 55,
+                db_w: 25,
+                enable_db: true,
+                expected_enforced_w: 175,
+            }
+        );
+        assert_eq!(
+            plan_uniwill_ctgp_db(220.0, 95.0, 95.0, 55, 25),
+            UniwillPowerPlan {
+                ctgp_w: 55,
+                db_w: 25,
+                enable_db: true,
+                expected_enforced_w: 175,
+            }
+        );
+    }
+
+    #[test]
+    fn gpu_power_profile_and_verify_flag_parse_cleanly() {
+        let profile = parse_gpu_power_profile("5.00, 175.00, 95.00, 130.00").unwrap();
+        assert_eq!(profile.min_w, 5.0);
+        assert_eq!(profile.max_w, 175.0);
+        assert_eq!(profile.default_w, 95.0);
+        assert_eq!(profile.enforced_w, 130.0);
+        assert!(parse_gpu_power_profile("[N/A], [N/A]").is_none());
+
+        let req_verify: Request = serde_json::from_str(r#"{"verify":true}"#).unwrap();
+        assert!(req_verify.verify);
+        let req_plain: Request = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(!req_plain.verify);
     }
 }

@@ -20,6 +20,7 @@ struct AppActions {
     std::function<void(bool only_changed)> apply_tuning;
     std::function<void()> discard_tuning;
     std::function<void()> refresh_tuning;
+    std::function<void()> ensure_tuning;
 
     std::function<void()> pbo_read;
     std::function<void(const Json& cfg)> pbo_apply;

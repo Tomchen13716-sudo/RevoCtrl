@@ -53,6 +53,14 @@ void CompactView::build() {
     root_ = root_owned.get();
     scroll_->set_content(std::move(root_owned));
 
+    err_card_ = root_->add<Card>(pal, "", "", HeroTint::None, true);
+    err_card_->set_padding(Insets(10.0, 8.0, 10.0, 8.0));
+    err_card_->set_visible(false);
+    lbl_tuning_err_ = err_card_->body()->add<Label>(pal, "", 11.5, true, false, false);
+    lbl_tuning_err_->set_wrap(true);
+    lbl_tuning_err_->set_ellipsize(false);
+    lbl_tuning_err_->set_color(pal->danger_rgba);
+
     // 1. Live 2x2 Bento Ring Gauge Strip
     {
         auto* grid = root_->add<ResponsiveGrid>(pal, 2, 160.0, 8.0, 8.0, false);
@@ -557,6 +565,14 @@ void CompactView::refresh_labels() {
 
 void CompactView::refresh() {
     syncing_ = true;
+    if (err_card_ && lbl_tuning_err_) {
+        bool has_err = !state_->tuning_error.empty();
+        err_card_->set_visible(has_err);
+        if (has_err) {
+            lbl_tuning_err_->set_color(theme_->palette().danger_rgba);
+            lbl_tuning_err_->set_text(state_->tuning_error);
+        }
+    }
     char buf[128];
 
     // Live Ring Gauge Strip

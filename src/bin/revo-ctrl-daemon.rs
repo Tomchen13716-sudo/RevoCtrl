@@ -198,6 +198,197 @@ fn save_pbo_last(pbo: &Value) {
     }
 }
 
+fn tuning_last_path() -> PathBuf {
+    linux::config_dir().join("tuning-last.json")
+}
+
+fn load_tuning_last() -> Option<Value> {
+    let text = fs::read_to_string(tuning_last_path()).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    val.as_object().is_some_and(|m| !m.is_empty()).then_some(val)
+}
+
+fn save_tuning_last(cfg: &Value) {
+    if cfg.as_object().is_none_or(|m| m.is_empty()) {
+        return;
+    }
+    let path = tuning_last_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(cfg) {
+        let _ = fs::write(path, text);
+    }
+}
+
+fn merge_tuning_apply(dst: &mut Value, config: &Value, report: &Value) {
+    use std::collections::HashSet;
+    let failed: HashSet<&str> = report["results"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|it| it["ok"] == json!(false))
+                .filter_map(|it| it["target"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let target_ok = |name: &str| !failed.contains(name);
+
+    if !dst.is_object() {
+        *dst = json!({});
+    }
+    let root = dst.as_object_mut().expect("object");
+
+    if let Some(gpu_cfg) = config.get("gpu").and_then(Value::as_object) {
+        if !gpu_cfg.is_empty() {
+            let entry = root.entry("gpu").or_insert_with(|| json!({}));
+            if !entry.is_object() {
+                *entry = json!({});
+            }
+            let gpu_dst = entry.as_object_mut().expect("object");
+            if let Some(idx) = gpu_cfg.get("index") {
+                gpu_dst.insert("index".into(), idx.clone());
+            }
+            if let Some(pl) = gpu_cfg.get("powerLimitW") {
+                if target_ok("gpu/power-limit") {
+                    gpu_dst.insert("powerLimitW".into(), pl.clone());
+                }
+            }
+            if let Some(p) = gpu_cfg.get("persistence") {
+                if target_ok("gpu/persistence") {
+                    gpu_dst.insert("persistence".into(), p.clone());
+                }
+            }
+            if let Some(lgc) = gpu_cfg.get("lockGpuClocks") {
+                if target_ok("gpu/lock-gpu-clocks") {
+                    gpu_dst.insert("lockGpuClocks".into(), lgc.clone());
+                    gpu_dst.remove("resetGpuClocks");
+                }
+            } else if gpu_cfg.get("resetGpuClocks").and_then(Value::as_bool) == Some(true)
+                && target_ok("gpu/reset-gpu-clocks")
+            {
+                gpu_dst.remove("lockGpuClocks");
+                gpu_dst.remove("resetGpuClocks");
+            }
+            if let Some(lmc) = gpu_cfg.get("lockMemoryClocks") {
+                if target_ok("gpu/lock-memory-clocks") {
+                    gpu_dst.insert("lockMemoryClocks".into(), lmc.clone());
+                    gpu_dst.remove("resetMemoryClocks");
+                }
+            } else if gpu_cfg.get("resetMemoryClocks").and_then(Value::as_bool) == Some(true)
+                && target_ok("gpu/reset-memory-clocks")
+            {
+                gpu_dst.remove("lockMemoryClocks");
+                gpu_dst.remove("resetMemoryClocks");
+            }
+            let has_setting = gpu_dst.keys().any(|k| k != "index");
+            if !has_setting {
+                root.remove("gpu");
+            }
+        }
+    }
+
+    if let Some(cpu_cfg) = config.get("cpu").and_then(Value::as_object) {
+        let entry = root.entry("cpu").or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        let cpu_dst = entry.as_object_mut().expect("object");
+        if let Some(v) = cpu_cfg.get("amdStatus") {
+            if target_ok("amd_pstate/status") {
+                cpu_dst.insert("amdStatus".into(), v.clone());
+            }
+        }
+        if let Some(v) = cpu_cfg.get("dynamicEpp") {
+            if target_ok("amd_pstate/dynamic_epp") {
+                cpu_dst.insert("dynamicEpp".into(), v.clone());
+            }
+        }
+        if let Some(pols) = cpu_cfg.get("policies").and_then(Value::as_array) {
+            let pol_dst = cpu_dst
+                .entry("policies")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .expect("array");
+            for p in pols {
+                let Some(id) = p.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if failed.contains(format!("cpu/{id}").as_str()) {
+                    continue;
+                }
+                let mut merged = pol_dst
+                    .iter()
+                    .find(|existing| existing.get("id").and_then(Value::as_str) == Some(id))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                merged.insert("id".into(), json!(id));
+                for (field, node) in [
+                    ("governor", "scaling_governor"),
+                    ("epp", "energy_performance_preference"),
+                    ("minFreqKhz", "scaling_min_freq"),
+                    ("maxFreqKhz", "scaling_max_freq"),
+                    ("boost", "boost"),
+                ] {
+                    if let Some(val) = p.get(field) {
+                        if target_ok(&format!("cpu/{id}/{node}")) {
+                            merged.insert(field.into(), val.clone());
+                        }
+                    }
+                }
+                if merged.len() > 1 {
+                    if let Some(slot) = pol_dst
+                        .iter_mut()
+                        .find(|existing| existing.get("id").and_then(Value::as_str) == Some(id))
+                    {
+                        *slot = Value::Object(merged);
+                    } else {
+                        pol_dst.push(Value::Object(merged));
+                    }
+                }
+            }
+        }
+        let cpu_empty = cpu_dst.get("amdStatus").is_none()
+            && cpu_dst.get("dynamicEpp").is_none()
+            && cpu_dst
+                .get("policies")
+                .and_then(Value::as_array)
+                .is_none_or(|a| a.is_empty());
+        if cpu_empty {
+            root.remove("cpu");
+        }
+    }
+
+    if let Some(smu_cfg) = config.get("smu").and_then(Value::as_object) {
+        if !smu_cfg.is_empty() && !failed.contains("smu/ryzenadj") {
+            let entry = root.entry("smu").or_insert_with(|| json!({}));
+            if !entry.is_object() {
+                *entry = json!({});
+            }
+            let smu_dst = entry.as_object_mut().expect("object");
+            for (field, target) in [
+                ("stapmLimitMw", "smu/stapm"),
+                ("fastLimitMw", "smu/fast"),
+                ("slowLimitMw", "smu/slow"),
+                ("slowTime", "smu/slow-time"),
+                ("stapmTime", "smu/stapm-time"),
+                ("tctlTemp", "smu/tctl"),
+            ] {
+                if let Some(v) = smu_cfg.get(field) {
+                    if target_ok(target) {
+                        smu_dst.insert(field.into(), v.clone());
+                    }
+                }
+            }
+            if smu_dst.is_empty() {
+                root.remove("smu");
+            }
+        }
+    }
+}
+
 fn system_is_zh(lang_pref: &str) -> bool {
     match lang_pref {
         "zh-CN" => true,
@@ -455,6 +646,7 @@ struct SharedState {
     prefs: UiPrefs,
     smu_last: Option<Value>,
     pbo_last: Option<Value>,
+    tuning_last: Option<Value>,
     gpu_caps: Option<Vec<u64>>,
     fan_state: Value,
     cooler_state: Value,
@@ -471,9 +663,18 @@ impl SharedState {
     fn new(prefs: UiPrefs) -> Self {
         tuning::ensure_runtime_dir();
         let fan_initial = fan::status();
+        let tuning_last = load_tuning_last();
+        let smu_last = load_smu_last().or_else(|| {
+            tuning_last
+                .as_ref()
+                .and_then(|t| t.get("smu"))
+                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                .cloned()
+        });
         Self {
-            smu_last: load_smu_last(),
+            smu_last,
             pbo_last: load_pbo_last(),
+            tuning_last,
             gpu_caps: None,
             fan_state: fan_initial,
             cooler_state: json!({
@@ -1138,6 +1339,25 @@ impl Daemon {
     }
 
     fn tuning_apply(self: &Arc<Self>, config: &Value) -> Result<Value, String> {
+        self.tuning_apply_internal(config, true)
+    }
+
+    fn tuning_ensure(self: &Arc<Self>) -> Result<Value, String> {
+        let mut cfg = self
+            .state
+            .lock()
+            .unwrap()
+            .tuning_last
+            .clone()
+            .unwrap_or_else(|| json!({}));
+        if !cfg.is_object() {
+            cfg = json!({});
+        }
+        cfg["verify"] = json!(true);
+        self.tuning_apply_internal(&cfg, false)
+    }
+
+    fn tuning_apply_internal(self: &Arc<Self>, config: &Value, persist: bool) -> Result<Value, String> {
         // The pkexec helper runs as root; the governor files must belong to the session user.
         tuning::ensure_runtime_dir();
         let json_str = serde_json::to_string(config).map_err(|e| e.to_string())?;
@@ -1149,6 +1369,20 @@ impl Daemon {
                 if smu.as_object().is_some_and(|m| !m.is_empty()) {
                     save_smu_last(smu);
                     self.state.lock().unwrap().smu_last = Some(smu.clone());
+                }
+            }
+            if persist {
+                let mut saved = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .tuning_last
+                    .clone()
+                    .unwrap_or_else(|| json!({}));
+                merge_tuning_apply(&mut saved, config, &val);
+                if saved.as_object().is_some_and(|m| !m.is_empty()) {
+                    save_tuning_last(&saved);
+                    self.state.lock().unwrap().tuning_last = Some(saved);
                 }
             }
             let updated = self.read_tuning_with_caps();
@@ -1541,6 +1775,10 @@ impl Daemon {
                 Ok(v) => (v, false),
                 Err(e) => (json!({"error": e}), true),
             },
+            "tuning_ensure" => match self.tuning_ensure() {
+                Ok(v) => (v, false),
+                Err(e) => (json!({"error": e}), true),
+            },
             "pbo_read" => match self.pbo_read() {
                 Ok(v) => (v, false),
                 Err(e) => (json!({"error": e}), true),
@@ -1756,7 +1994,7 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
                         }));
                     }
                     // SMU/tuning/PBO/preset calls serialize on the tuning lane so pkexec/SMU calls never race or stall other controls.
-                    "tuning_read" | "tuning_apply" | "pbo_read" | "pbo_apply" | "preset_apply" => {
+                    "tuning_read" | "tuning_apply" | "tuning_ensure" | "pbo_read" | "pbo_apply" | "preset_apply" => {
                         let d = Arc::clone(&daemon);
                         let reply_tx = tx.clone();
                         let _ = daemon.tuning_lane.send(Box::new(move || {
@@ -1930,6 +2168,11 @@ fn main() -> ExitCode {
         daemon.open_or_raise_ui(Some(m));
     } else if !daemon_only {
         daemon.open_or_raise_ui(None);
+    } else if daemon.state.lock().unwrap().tuning_last.is_some() {
+        let d = Arc::clone(&daemon);
+        let _ = daemon.tuning_lane.send(Box::new(move || {
+            let _ = d.tuning_ensure();
+        }));
     }
 
     while !daemon.stop.load(Ordering::Acquire) {
@@ -2092,5 +2335,41 @@ mod tests {
         ));
         assert_eq!(rx1.try_recv().unwrap()["reply"]["event"], "coalesced");
         assert!(rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn merge_tuning_apply_keeps_only_succeeded_targets_and_clears_reset_locks() {
+        let mut dst = json!({
+            "gpu": {
+                "index": 0,
+                "powerLimitW": 130,
+                "lockGpuClocks": {"min": 1500, "max": 2400}
+            }
+        });
+        let cfg = json!({
+            "gpu": {
+                "index": 0,
+                "powerLimitW": 175,
+                "resetGpuClocks": true
+            },
+            "cpu": {
+                "policies": [
+                    {"id": "policy0", "governor": "performance", "maxFreqKhz": 5200000}
+                ]
+            }
+        });
+        let rep = json!({
+            "results": [
+                {"target": "gpu/reset-gpu-clocks", "ok": true},
+                {"target": "gpu/power-limit", "ok": false, "error": "Firmware ceiling stayed at 95 W"},
+                {"target": "cpu/policy0/scaling_governor", "ok": true},
+                {"target": "cpu/policy0/scaling_max_freq", "ok": false, "error": "EACCES"}
+            ]
+        });
+        merge_tuning_apply(&mut dst, &cfg, &rep);
+        assert_eq!(dst["gpu"]["powerLimitW"], 130);
+        assert!(dst["gpu"].get("lockGpuClocks").is_none());
+        assert_eq!(dst["cpu"]["policies"][0]["governor"], "performance");
+        assert!(dst["cpu"]["policies"][0].get("maxFreqKhz").is_none());
     }
 }

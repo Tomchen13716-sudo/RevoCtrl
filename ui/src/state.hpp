@@ -213,6 +213,7 @@ struct AppState {
 
     bool dirty_tuning_initialized = false;
     bool tuning_busy = false;
+    std::string tuning_error;
 
     static void push_hist(std::deque<Sample>& q, int64_t now_ms, double val) {
         while (!q.empty() && now_ms - q.front().time_ms > 60000) q.pop_front();

@@ -48,6 +48,8 @@ private:
     std::unique_ptr<ScrollView> scroll_owned_;
     ScrollView* scroll_ = nullptr;
     Box* root_ = nullptr;
+    Card* err_card_ = nullptr;
+    Label* lbl_tuning_err_ = nullptr;
     bool syncing_ = false;
 
     // Live strip labels & ring gauges

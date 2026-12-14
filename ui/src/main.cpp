@@ -194,7 +194,13 @@ static bool parse_ec_profile(const std::string& cfg, Json& out, std::string& err
 
 static void show_toast(AppContext* ctx, const std::string& msg, bool is_error = false) {
     if (!ctx || ctx->closing || !ctx->root) return;
-    ctx->root->show_toast(msg, is_error, 3600);
+    ctx->root->show_toast(msg, is_error, is_error ? 7000 : 3600);
+}
+
+static std::string format_apply_failed(const std::string& reason) {
+    if (reason.empty()) return "Apply failed: Unknown error";
+    if (reason.rfind("Apply failed", 0) == 0) return reason;
+    return std::string("Apply failed: ") + reason;
 }
 
 static void refresh_header_controls(AppContext* ctx) {
@@ -624,7 +630,7 @@ static void on_system_set_reply(AppContext* ctx, bool ok, const Json& data,
                                 const std::string& err, bool toast_applied = false) {
     ctx->system_user_ts_ms = 0;
     if (!ok) {
-        show_toast(ctx, err, true);
+        show_toast(ctx, format_apply_failed(err), true);
         ctx->ipc.call("system_read", Json::object(), [ctx](bool rok, const Json& rdata, const std::string&) {
             if (rok && !ctx->closing) {
                 ctx->state.system = rdata;
@@ -636,6 +642,45 @@ static void on_system_set_reply(AppContext* ctx, bool ok, const Json& data,
     ctx->state.system = data;
     if (toast_applied) show_toast(ctx, ctx->i18n.t("Applied"));
     refresh_active_view(ctx);
+}
+
+static std::string extract_tuning_error(const Json& report);
+
+static void handle_tuning_reply(AppContext* ctx, bool ok, const Json& res, const std::string& err,
+                                bool toast_on_ok, const std::string& ok_msg) {
+    if (!ctx || ctx->closing) return;
+    ctx->state.tuning_busy = false;
+    if (!ok) {
+        ctx->state.tuning_error = format_apply_failed(err);
+        show_toast(ctx, ctx->state.tuning_error, true);
+        refresh_active_view(ctx);
+        return;
+    }
+    const Json& rep = res["report"].is_obj() ? res["report"] : res;
+    const Json& tun = !rep["tuning"].is_null() ? rep["tuning"] : res["tuning"];
+    std::string apply_err = extract_tuning_error(rep);
+    if (!tun.is_null()) {
+        ctx->state.tuning = tun;
+        ctx->state.sync_tuning_from_live(apply_err.empty());
+    }
+    if (!apply_err.empty()) {
+        ctx->state.tuning_error = format_apply_failed(apply_err);
+        show_toast(ctx, ctx->state.tuning_error, true);
+    } else {
+        ctx->state.tuning_error.clear();
+        if (toast_on_ok) show_toast(ctx, ok_msg);
+    }
+    refresh_active_view(ctx);
+}
+
+static void ensure_startup_tuning(AppContext* ctx) {
+    if (!ctx || ctx->closing || ctx->state.tuning_busy || !ctx->ipc.is_connected()) return;
+    ctx->state.tuning_busy = true;
+    ctx->state.tuning_error.clear();
+    refresh_active_view(ctx);
+    ctx->ipc.call("tuning_ensure", Json::object(), [ctx](bool ok, const Json& res, const std::string& err) {
+        handle_tuning_reply(ctx, ok, res, err, false, "");
+    });
 }
 
 static void send_subscribe(AppContext* ctx) {
@@ -650,6 +695,7 @@ static void send_subscribe(AppContext* ctx) {
             return;
         }
         ingest_snapshot(ctx, snap);
+        ensure_startup_tuning(ctx);
     });
 }
 
@@ -662,7 +708,7 @@ static void cancel_fan_debounce(AppContext* ctx) {
 }
 
 static void on_fan_cmd_reply(AppContext* ctx, bool ok, const Json&, const std::string& err) {
-    if (!ctx->closing && !ok) show_toast(ctx, err, true);
+    if (!ctx->closing && !ok) show_toast(ctx, format_apply_failed(err), true);
 }
 
 static void send_debounced_fan(AppContext* ctx, Json req, int delay_ms) {
@@ -707,7 +753,7 @@ static void send_debounced_cooler(AppContext* ctx, const std::string& key, Json 
                 if (ctx->cooler_user_ts_ms <= req_ts) ctx->cooler_user_ts_ms = 0;
                 if (!ok) {
                     ctx->cooler_user_ts_ms = 0;
-                    show_toast(ctx, err, true);
+                    show_toast(ctx, format_apply_failed(err), true);
                     ctx->ipc.call("cooler_cmd", Json(JsonObject{
                         {"request", Json(JsonObject{{"action", "list"}})}
                     }));
@@ -730,17 +776,24 @@ static std::string extract_tuning_error(const Json& report) {
     if (!report.is_obj()) return "";
     long long failed = report["failed"].as_int(0);
     if (failed <= 0) return "";
+    std::string combined;
     for (const auto& item : report["results"].as_arr()) {
         if (!item["ok"].as_bool(true)) {
-            if (item["error"].is_str() && !item["error"].as_str().empty()) {
-                return item["error"].as_str();
+            std::string part;
+            std::string tgt = item["target"].as_str();
+            std::string err = item["error"].as_str();
+            if (!err.empty()) {
+                part = tgt.empty() ? err : (tgt + ": " + err);
+            } else if (!tgt.empty()) {
+                part = tgt + " failed";
             }
-            if (item["target"].is_str() && !item["target"].as_str().empty()) {
-                return std::string("Failed: ") + item["target"].as_str();
+            if (!part.empty()) {
+                if (!combined.empty()) combined += "; ";
+                combined += part;
             }
         }
     }
-    return "Some tuning targets failed";
+    return combined.empty() ? std::string("Some tuning targets failed") : combined;
 }
 
 static void setup_actions(AppContext* ctx) {
@@ -823,45 +876,35 @@ static void setup_actions(AppContext* ctx) {
         ctx->state.turbo["preferred"] = enabled;
         ctx->ipc.call("turbo_set", Json(JsonObject{{"enabled", enabled}}),
             [ctx](bool ok, const Json&, const std::string& err) {
-                if (!ctx->closing && !ok) show_toast(ctx, err, true);
+                if (!ctx->closing && !ok) show_toast(ctx, format_apply_failed(err), true);
             });
     };
 
     a.apply_tuning = [ctx](bool only_changed) {
         if (ctx->state.tuning_busy) return;
         if (only_changed && ctx->state.pending_tuning_diffs().empty()) {
+            ctx->state.tuning_error.clear();
             refresh_active_view(ctx);
             return;
         }
         Json cfg = ctx->state.build_tuning_config(only_changed);
         ctx->state.tuning_busy = true;
+        ctx->state.tuning_error.clear();
         refresh_active_view(ctx);
         ctx->ipc.call("tuning_apply", Json(JsonObject{{"config", std::move(cfg)}}),
             [ctx](bool ok, const Json& res, const std::string& err) {
-                if (ctx->closing) return;
-                ctx->state.tuning_busy = false;
-                if (!ok) {
-                    show_toast(ctx, err, true);
-                    refresh_active_view(ctx);
-                    return;
-                }
-                std::string apply_err = extract_tuning_error(res);
-                if (!res["tuning"].is_null()) {
-                    ctx->state.tuning = res["tuning"];
-                    ctx->state.sync_tuning_from_live(apply_err.empty());
-                }
-                if (!apply_err.empty()) {
-                    show_toast(ctx, apply_err, true);
-                } else {
-                    show_toast(ctx, ctx->i18n.t("Applied"));
-                }
-                refresh_active_view(ctx);
+                handle_tuning_reply(ctx, ok, res, err, true, ctx->i18n.t("Applied"));
             });
     };
 
     a.discard_tuning = [ctx]() {
+        ctx->state.tuning_error.clear();
         ctx->state.sync_tuning_from_live(true);
         refresh_active_view(ctx);
+    };
+
+    a.ensure_tuning = [ctx]() {
+        ensure_startup_tuning(ctx);
     };
 
     a.refresh_tuning = [ctx]() {
@@ -914,21 +957,23 @@ static void setup_actions(AppContext* ctx) {
                 if (ctx->closing) return;
                 set_pbo_busy(ctx, false);
                 if (!ok) {
-                    show_toast(ctx, err, true);
+                    show_toast(ctx, format_apply_failed(err), true);
                     refresh_active_view(ctx);
                     return;
                 }
                 long long applied_cnt = static_cast<long long>(res["appliedCount"].as_int(0));
                 long long failed_cnt = static_cast<long long>(res["failedCount"].as_int(0));
                 bool bad_verify = res["verified"].is_bool() && !res["verified"].as_bool();
-                char msg[160];
+                char msg[220];
                 if (bad_verify) {
-                    std::snprintf(msg, sizeof(msg), "PBO applied (%lld ok), CO readback mismatch", applied_cnt);
+                    std::snprintf(msg, sizeof(msg), "Apply failed: CO readback mismatch (PBO applied %lld)", applied_cnt);
                 } else if (failed_cnt > 0 && !res["failed"].as_arr().empty() &&
                            res["failed"].as_arr()[0]["error"].is_str()) {
-                    std::snprintf(msg, sizeof(msg), "PBO: %lld ok, %lld failed (%s)",
-                                  applied_cnt, failed_cnt,
-                                  res["failed"].as_arr()[0]["error"].as_str().c_str());
+                    std::snprintf(msg, sizeof(msg), "Apply failed: %s (PBO %lld ok, %lld failed)",
+                                  res["failed"].as_arr()[0]["error"].as_str().c_str(),
+                                  applied_cnt, failed_cnt);
+                } else if (failed_cnt > 0) {
+                    std::snprintf(msg, sizeof(msg), "Apply failed: PBO %lld ok, %lld failed", applied_cnt, failed_cnt);
                 } else {
                     std::snprintf(msg, sizeof(msg), "PBO applied (%lld ok, %lld failed)", applied_cnt, failed_cnt);
                 }
@@ -940,27 +985,11 @@ static void setup_actions(AppContext* ctx) {
     a.apply_preset = [ctx](const std::string& id) {
         if (ctx->state.tuning_busy) return;
         ctx->state.tuning_busy = true;
+        ctx->state.tuning_error.clear();
         refresh_active_view(ctx);
         ctx->ipc.call("preset_apply", Json(JsonObject{{"id", id}}),
             [ctx](bool ok, const Json& res, const std::string& err) {
-                if (ctx->closing) return;
-                ctx->state.tuning_busy = false;
-                if (!ok) {
-                    show_toast(ctx, err, true);
-                    refresh_active_view(ctx);
-                    return;
-                }
-                std::string apply_err = extract_tuning_error(res["report"]);
-                if (!res["report"]["tuning"].is_null()) {
-                    ctx->state.tuning = res["report"]["tuning"];
-                    ctx->state.sync_tuning_from_live(apply_err.empty());
-                }
-                if (!apply_err.empty()) {
-                    show_toast(ctx, apply_err, true);
-                } else {
-                    show_toast(ctx, res["preset"].as_str("Applied"));
-                }
-                refresh_active_view(ctx);
+                handle_tuning_reply(ctx, ok, res, err, true, res["preset"].as_str("Applied"));
             });
     };
 
@@ -1267,7 +1296,7 @@ static void setup_actions(AppContext* ctx) {
                 [ctx, req_ts](bool ok, const Json&, const std::string& err) {
                     if (ctx->closing) return;
                     if (ctx->lighting_user_ts_ms <= req_ts) ctx->lighting_user_ts_ms = 0;
-                    if (!ok) show_toast(ctx, err, true);
+                    if (!ok) show_toast(ctx, format_apply_failed(err), true);
                 });
         });
     };
@@ -1528,6 +1557,9 @@ static bool build_window(AppContext* ctx) {
             if (act == "show") {
                 if (data["mode"].is_str()) apply_mode(ctx, data["mode"].as_str(), false);
                 if (ctx->backend) ctx->backend->raise();
+                if (!ctx->state.tuning_busy && ctx->state.pending_tuning_diffs().empty()) {
+                    ensure_startup_tuning(ctx);
+                }
             } else if (act == "quit") {
                 ctx->closing = true;
                 if (ctx->backend) ctx->backend->request_quit();
