@@ -66,6 +66,11 @@ pub struct Ec {
 }
 
 impl Ec {
+    #[cfg(test)]
+    pub(crate) fn mock(file: File) -> Self {
+        Self { file, bytes: vec![0; EC_SIZE] }
+    }
+
     pub fn open() -> Result<Ec, String> {
         ensure()?;
         let mut file = OpenOptions::new()

@@ -427,6 +427,7 @@ pub struct Session {
     cached_tuxedo_duties: Option<(u8, u8)>,
     tuxedo_needs_auto: bool,
     pending_tuxedo_auto: Option<Instant>,
+    retry_restore: bool,
     stop: bool,
 }
 
@@ -475,6 +476,7 @@ impl Session {
             cached_tuxedo_duties: None,
             tuxedo_needs_auto: false,
             pending_tuxedo_auto: None,
+            retry_restore: false,
             stop: false,
         })
     }
@@ -501,6 +503,7 @@ impl Session {
             cached_tuxedo_duties: Some((d1, d2)),
             tuxedo_needs_auto: true,
             pending_tuxedo_auto: None,
+            retry_restore: false,
             stop: false,
         }
     }
@@ -547,6 +550,7 @@ impl Session {
             cached_tuxedo_duties: None,
             tuxedo_needs_auto: false,
             pending_tuxedo_auto: None,
+            retry_restore: false,
             stop: false,
         })
     }
@@ -673,6 +677,13 @@ impl Session {
             .handles
             .get_mut(id)
             .ok_or_else(|| "Fan channel is not writable".to_owned())?;
+        if handles.original_pwm.is_empty()
+            || (handles.enable.is_some() && handles.original_enable.is_none())
+        {
+            return Err("Cannot save original fan settings".into());
+        }
+        // A mode change alone already requires rollback.
+        handles.touched = true;
         if let Some(enable) = handles.enable.as_mut() {
             if mode != "manual" {
                 put(enable, b"1").map_err(|error| format!("Failed writing pwm_enable: {error}"))?;
@@ -681,7 +692,6 @@ impl Session {
         let raw = raw_duty(duty).to_string();
         put(&mut handles.pwm, raw.as_bytes())
             .map_err(|error| format!("Failed writing fan PWM: {error}"))?;
-        handles.touched = true;
         Ok(())
     }
 
@@ -702,22 +712,39 @@ impl Session {
         if !handles.touched {
             return Ok(());
         }
+        // Always attempt mode restoration, even if PWM is unwritable.
+        let pwm = if handles.original_pwm.is_empty() {
+            Ok(())
+        } else {
+            put(&mut handles.pwm, handles.original_pwm.as_bytes())
+        };
         if let (Some(enable), Some(original)) =
             (handles.enable.as_mut(), handles.original_enable.as_deref())
         {
-            let _ = put(enable, original.as_bytes());
+            put(enable, original.as_bytes()).map_err(|e| format!("Restore mode: {e}"))?;
         }
-        if !handles.original_pwm.is_empty() {
-            let _ = put(&mut handles.pwm, handles.original_pwm.as_bytes());
+        if handles.original_enable.as_deref().map_or(true, |m| m == "1") {
+            pwm.map_err(|e| format!("Restore PWM: {e}"))?;
         }
         handles.touched = false;
         Ok(())
     }
 
+    fn fail_safe(&mut self, reason: &str) -> Value {
+        self.restore_all();
+        let status = if self.retry_restore {
+            "restore failed, retry pending"
+        } else {
+            "previous fan settings restored"
+        };
+        self.report_cached(Some(&format!("{reason}: {status}")), false)
+    }
+
     pub fn restore_all(&mut self) {
+        self.retry_restore = false;
         let ids: Vec<String> = self.handles.keys().cloned().collect();
         for id in ids {
-            let _ = self.restore(&id);
+            self.retry_restore |= self.restore(&id).is_err();
         }
         self.active = None;
         self.pending_tuxedo_auto = None;
@@ -729,6 +756,7 @@ impl Session {
             }
         }
         self.ec_restore();
+        self.retry_restore |= self.tuxedo_needs_auto;
     }
 
     fn should_defer_tuxedo_auto(&self, previous_duty: Option<u8>) -> bool {
@@ -749,7 +777,7 @@ impl Session {
     fn restore_user_auto(&mut self) -> bool {
         let ids: Vec<String> = self.handles.keys().cloned().collect();
         for id in ids {
-            let _ = self.restore(&id);
+            self.retry_restore |= self.restore(&id).is_err();
         }
         let prev_duty = self.active.take().map(|active| active.applied);
         self.ec_restore();
@@ -766,6 +794,7 @@ impl Session {
                 }
             }
         }
+        self.retry_restore |= self.tuxedo_needs_auto;
         false
     }
 
@@ -786,32 +815,16 @@ impl Session {
                 return Some(self.report_cached(Some("Restored BIOS/kernel automatic fan control"), false));
             }
         }
-        None
+        self.retry_restore = true;
+        Some(self.report_cached(Some("Fan restoration failed"), false))
     }
 
-    fn temp_for(&self, source: Source, id: &str) -> Option<f64> {
+    fn temp_for(&self, source: Source) -> Option<f64> {
         let temps = chip_temps(&self.root);
-        let picked = match source {
+        match source {
             Source::Cpu => cpu_temp(&temps),
             Source::Gpu => gpu_temp(&temps),
-        };
-        picked
-            .or_else(|| {
-                self.channels
-                    .iter()
-                    .find(|channel| channel.id == id)
-                    .and_then(|channel| channel.temp.as_ref())
-                    .and_then(|path| number(path))
-                    .map(|milli| milli as f64 / 1000.0)
-            })
-            .or_else(|| {
-                temps
-                    .iter()
-                    .map(|(_, celsius)| *celsius)
-                    .fold(None, |last, celsius| {
-                        Some(last.map_or(celsius, |value: f64| value.max(celsius)))
-                    })
-            })
+        }
     }
 
     fn take_over(
@@ -849,7 +862,7 @@ impl Session {
                 });
                 self.report_cached(None, false)
             }
-            Err(error) => self.report_cached(Some(&error), false),
+            Err(error) => self.fail_safe(&error),
         }
     }
 
@@ -882,25 +895,29 @@ impl Session {
         };
         let target = match kind {
             Kind::Curve => {
-                let Some(temp) = self.temp_for(source, "") else {
-                    return self.report(Some("No temperature reading available for EC curve"));
+                let Some(temp) = self.temp_for(source) else {
+                    return self.fail_safe("No temperature reading available for EC curve");
                 };
                 curve_duty(&points, temp)
             }
             Kind::Manual => duty.unwrap_or(60).min(100),
         };
-        let (original_duty, original_mode) = match self.ec.as_ref() {
-            Some(ec) => (
-                ec.get(profile.duty),
-                profile.mode.map(|offset| ec.get(offset)),
-            ),
-            None => return self.report(Some("EC channel is not open")),
+        let (original_duty, original_mode) = if let Some(state) = &self.ec_active {
+            if state.profile.duty != profile.duty || state.profile.mode != profile.mode {
+                return self.report(Some("Restore EC before changing register offsets"));
+            }
+            (state.original_duty, state.original_mode)
+        } else if let Some(ec) = self.ec.as_mut() {
+            if let Err(error) = ec.reload() {
+                return self.report(Some(&error));
+            }
+            (ec.get(profile.duty), profile.mode.map(|offset| ec.get(offset)))
+        } else {
+            return self.report(Some("EC channel is not open"));
         };
-        if let Err(error) = self.ec_write(&profile, target) {
-            return self.report(Some(&error));
-        }
+        // Save the snapshot before either register can change.
         self.ec_active = Some(EcActive {
-            profile,
+            profile: profile.clone(),
             points,
             source,
             kind,
@@ -909,23 +926,33 @@ impl Session {
             original_mode,
             last_assert: Instant::now(),
         });
+        if let Err(error) = self.ec_write(&profile, target) {
+            return self.fail_safe(&error);
+        }
         self.report(None)
     }
 
     fn ec_restore(&mut self) {
-        let Some(state) = self.ec_active.take() else {
-            return;
-        };
+        let Some(state) = self.ec_active.as_ref() else { return };
         let Some(ec) = self.ec.as_mut() else {
+            self.retry_restore = true;
             return;
         };
-        if let Some(offset) = state.profile.mode {
-            let _ = ec.put(offset, state.original_mode.unwrap_or(state.profile.auto));
+        let duty = ec.put(state.profile.duty, state.original_duty);
+        let mode = state.profile.mode.map(|offset| {
+            ec.put(offset, state.original_mode.unwrap_or(state.profile.auto))
+        }).transpose();
+        if duty.is_ok() && mode.is_ok() {
+            self.ec_active = None;
+        } else {
+            self.retry_restore = true;
         }
-        let _ = ec.put(state.profile.duty, state.original_duty);
     }
 
     pub fn handle(&mut self, request: Request) -> Value {
+        if self.retry_restore && !matches!(request, Request::FanStop) {
+            return self.fail_safe("Retrying fan restoration");
+        }
         match request {
             Request::FanStatus => {
                 if let Some(fans) = self.uw.as_ref() {
@@ -935,6 +962,9 @@ impl Session {
             }
             Request::FanRestore => {
                 let refreshed = self.restore_user_auto();
+                if self.retry_restore {
+                    return self.report_cached(Some("Fan restoration failed"), false);
+                }
                 if refreshed {
                     if let Some(fans) = self.uw.as_ref() {
                         self.cached_tuxedo_duties = Some(fans.read_duties());
@@ -950,6 +980,9 @@ impl Session {
             } => {
                 if !enabled {
                     let refreshed = self.restore_user_auto();
+                    if self.retry_restore {
+                        return self.report_cached(Some("Fan restoration failed"), false);
+                    }
                     if refreshed {
                         if let Some(fans) = self.uw.as_ref() {
                             self.cached_tuxedo_duties = Some(fans.read_duties());
@@ -961,8 +994,8 @@ impl Session {
                 if points.len() < 2 {
                     return self.report_cached(Some("Fan curve needs at least 2 points"), false);
                 }
-                let Some(temp) = self.temp_for(source, &channel) else {
-                    return self.report_cached(Some("No temperature reading available"), false);
+                let Some(temp) = self.temp_for(source) else {
+                    return self.fail_safe("No temperature reading available");
                 };
                 let duty = curve_duty(&points, temp);
                 self.take_over(&channel, Kind::Curve, points, source, duty)
@@ -985,28 +1018,38 @@ impl Session {
             },
             Request::FanEcRestore => {
                 self.ec_restore();
+                if self.retry_restore {
+                    return self.report_cached(Some("Fan restoration failed"), false);
+                }
                 self.report(Some("Restored EC fan registers"))
             }
             Request::FanStop => {
                 self.restore_all();
                 self.stop = true;
+                if self.retry_restore {
+                    return self.report_cached(Some("Fan restoration failed"), false);
+                }
                 self.report(Some("Fan session stopped and restored"))
             }
         }
     }
 
     pub fn tick(&mut self) -> Option<Value> {
+        if self.retry_restore {
+            self.restore_all();
+            return None;
+        }
         let mut update = None;
 
         if let Some(active) = self.active.clone() {
             match active.kind {
                 Kind::Curve => {
-                    if let Some(temp) = self.temp_for(active.source, &active.id) {
+                    if let Some(temp) = self.temp_for(active.source) {
                         if let Some(next) =
                             step_towards(active.applied, curve_duty(&active.points, temp))
                         {
                             if let Err(error) = self.apply(&active.id, next) {
-                                return Some(self.report_cached(Some(&error), false));
+                                return Some(self.fail_safe(&error));
                             }
                             if let Some(active) = self.active.as_mut() {
                                 active.applied = next;
@@ -1015,12 +1058,14 @@ impl Session {
                             update = Some(self.report_cached(None, false));
                         } else if active.last_assert.elapsed() >= KEEPALIVE {
                             if let Err(error) = self.apply(&active.id, active.applied) {
-                                return Some(self.report_cached(Some(&error), false));
+                                return Some(self.fail_safe(&error));
                             }
                             if let Some(active) = self.active.as_mut() {
                                 active.last_assert = Instant::now();
                             }
                         }
+                    } else {
+                        return Some(self.fail_safe("Fan curve lost temperature reading"));
                     }
                 }
                 Kind::Manual => {
@@ -1028,7 +1073,7 @@ impl Session {
                     // the fans back within a couple of seconds of a single write.
                     if active.last_assert.elapsed() >= KEEPALIVE {
                         if let Err(error) = self.apply(&active.id, active.applied) {
-                            return Some(self.report_cached(Some(&error), false));
+                            return Some(self.fail_safe(&error));
                         }
                         if let Some(active) = self.active.as_mut() {
                             active.last_assert = Instant::now();
@@ -1041,12 +1086,12 @@ impl Session {
         if let Some(state) = self.ec_active.clone() {
             match state.kind {
                 Kind::Curve => {
-                    if let Some(temp) = self.temp_for(state.source, "") {
+                    if let Some(temp) = self.temp_for(state.source) {
                         if let Some(next) =
                             step_towards(state.applied, curve_duty(&state.points, temp))
                         {
                             if let Err(error) = self.ec_write(&state.profile, next) {
-                                return Some(self.report(Some(&error)));
+                                return Some(self.fail_safe(&error));
                             }
                             if let Some(state) = self.ec_active.as_mut() {
                                 state.applied = next;
@@ -1054,12 +1099,14 @@ impl Session {
                             }
                             update = Some(self.report(None));
                         }
+                    } else {
+                        return Some(self.fail_safe("Fan curve lost temperature reading"));
                     }
                 }
                 Kind::Manual => {
                     if state.last_assert.elapsed() >= KEEPALIVE {
                         if let Err(error) = self.ec_write(&state.profile, state.applied) {
-                            return Some(self.report(Some(&error)));
+                            return Some(self.fail_safe(&error));
                         }
                         if let Some(state) = self.ec_active.as_mut() {
                             state.last_assert = Instant::now();
@@ -1787,5 +1834,93 @@ mod tests {
 
         session.restore_all();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn mock_session(name: &str) -> (Session, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("revo-{name}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let hw = dir.join("hwmon0");
+        fs::create_dir(&hw).unwrap();
+        for (file, value) in [
+            ("name", "k10temp"), ("pwm1", "128"),
+            ("pwm1_enable", "2"), ("temp1_input", "60000"),
+        ] {
+            fs::write(hw.join(file), value).unwrap();
+        }
+        (Session::open_pwm_at(&dir).unwrap(), hw)
+    }
+
+    #[test]
+    fn sensor_loss_restores_pwm_even_with_unrelated_sensor() {
+        let (mut session, hw) = mock_session("lost");
+        session.handle(Request::FanCurve {
+            channel: "hwmon0/pwm1".into(),
+            points: vec![Point { c: 30, duty: 30 }, Point { c: 80, duty: 80 }],
+            source: Source::Cpu,
+            enabled: true,
+        });
+        assert!(session.active.is_some());
+        fs::remove_file(hw.join("temp1_input")).unwrap();
+        let disk = session.root.join("hwmon1");
+        fs::create_dir(&disk).unwrap();
+        fs::write(disk.join("name"), "nvme").unwrap();
+        fs::write(disk.join("temp1_input"), "40000").unwrap();
+        assert!(session.tick().is_some());
+        assert!(session.active.is_none());
+        assert_eq!(fs::read_to_string(hw.join("pwm1_enable")).unwrap(), "2");
+        assert_eq!(fs::read_to_string(hw.join("pwm1")).unwrap(), "128");
+        fs::remove_dir_all(&session.root).unwrap();
+    }
+
+    #[test]
+    fn partial_pwm_write_restores_mode_immediately() {
+        let (mut session, hw) = mock_session("partial");
+        let id = "hwmon0/pwm1";
+        session.handles.get_mut(id).unwrap().pwm = File::open(hw.join("pwm1")).unwrap();
+        session.handle(Request::FanManual { channel: id.into(), duty: 40 });
+        assert_eq!(fs::read_to_string(hw.join("pwm1_enable")).unwrap(), "2");
+        assert!(!session.handles[id].touched);
+        assert!(session.active.is_none());
+        fs::remove_dir_all(&session.root).unwrap();
+    }
+
+    #[test]
+    fn failed_mode_restore_retries_on_tick() {
+        let (mut session, hw) = mock_session("retry");
+        let id = "hwmon0/pwm1";
+        session.handle(Request::FanManual { channel: id.into(), duty: 40 });
+        let mode = hw.join("pwm1_enable");
+        let writable = session.handles.get_mut(id).unwrap().enable.replace(File::open(&mode).unwrap());
+        session.restore_all();
+        assert!(session.retry_restore);
+        session.handles.get_mut(id).unwrap().enable = writable;
+        session.tick();
+        assert!(!session.retry_restore);
+        assert_eq!(fs::read_to_string(mode).unwrap(), "2");
+        fs::remove_dir_all(&session.root).unwrap();
+    }
+
+    #[test]
+    fn repeated_ec_changes_and_sensor_loss_restore_first_snapshot() {
+        let (mut session, hw) = mock_session("ec");
+        let path = hw.join("ec");
+        let mut bytes = [0u8; 256];
+        bytes[1] = 2;
+        bytes[2] = 77;
+        fs::write(&path, bytes).unwrap();
+        let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        session.ec = Some(fan_ec::Ec::mock(file));
+        let profile: fan_ec::Profile = serde_json::from_str(r#"{"mode":1,"duty":2}"#).unwrap();
+        for duty in [40, 60] {
+            session.ec_take_over(profile.clone(), vec![], Source::Cpu, Some(duty));
+            assert_eq!(fs::read(&path).unwrap()[2], profile.raw(duty));
+        }
+        session.ec_take_over(profile, vec![Point { c: 30, duty: 30 }, Point { c: 80, duty: 80 }],
+                             Source::Cpu, None);
+        fs::remove_file(hw.join("temp1_input")).unwrap();
+        assert!(session.tick().is_some());
+        assert!(session.ec_active.is_none());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(&session.root).unwrap();
     }
 }
