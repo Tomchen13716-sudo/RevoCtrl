@@ -195,7 +195,7 @@ struct AppState {
     // Built-in fan draft
     static constexpr int min_fan_duty = 25;
     std::string fan_channel;
-    std::string fan_mode = "auto"; // "auto" | "curve" | "manual"
+    std::string fan_mode = "auto"; // "auto" (BIOS) | "software_auto" | "curve" | "manual"
     std::string fan_source = "cpu";
     int fan_manual_duty = 50;
     std::vector<CurvePt> fan_points = {{35, 30}, {50, 40}, {65, 58}, {80, 82}, {92, 100}};
@@ -203,6 +203,12 @@ struct AppState {
     const Json& selected_active_fan() const {
         if (fan["active_channels"].is_obj()) return fan["active_channels"][fan_channel];
         return fan["active"]["channel"].as_str() == fan_channel ? fan["active"] : fan["active_channels"];
+    }
+
+    bool fan_mode_confirmed() const {
+        const auto& active = selected_active_fan();
+        if (fan_restore_status() || active["kind"].as_str("auto") != fan_mode) return false;
+        return fan_mode != "manual" || active["duty"].as_int(-1) == fan_manual_duty;
     }
 
     int live_fan_duty() const {

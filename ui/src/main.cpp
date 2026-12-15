@@ -1103,6 +1103,13 @@ static void setup_actions(AppContext* ctx) {
         });
     };
 
+    a.fan_software_auto = [ctx](const std::string& channel) {
+        send_debounced_fan(ctx, Json(JsonObject{
+            {"action", "fan_software_auto"},
+            {"channel", channel}
+        }), 0);
+    };
+
     a.fan_manual = [ctx](const std::string& channel, int duty, bool immediate) {
         send_debounced_fan(ctx, Json(JsonObject{
             {"action", "fan_manual"},
@@ -1500,6 +1507,12 @@ static bool build_window(AppContext* ctx) {
             refresh_active_view(ctx);
         } else if (ev == "fan") {
             ctx->state.fan = data;
+            // Release the cold-start guard as soon as this channel confirms the
+            // requested policy and duty. Curve edits can still be in flight.
+            if (ctx->state.fan_mode != "curve" && ctx->state.fan_mode_confirmed() &&
+                (ctx->fan_user_channel.empty() || ctx->fan_user_channel == ctx->state.fan_channel)) {
+                ctx->fan_user_ts_ms = 0;
+            }
             if (data["error"].is_str() || data["restore_failed"].as_bool()) {
                 ctx->fan_user_ts_ms = 0;
                 show_toast(ctx, format_apply_failed(data["error"].as_str(data["note"].as_str())), true);

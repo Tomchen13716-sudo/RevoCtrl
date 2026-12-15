@@ -92,6 +92,7 @@ pub enum Request {
         #[serde(default = "enabled_default")]
         enabled: bool,
     },
+    FanSoftwareAuto { channel: String },
     FanManual {
         channel: String,
         duty: u8,
@@ -219,12 +220,21 @@ fn tuxedo_channels((duty1, duty2): (u8, u8)) -> Vec<Channel> {
 }
 
 pub fn chip_temps(root: &Path) -> Vec<(String, f64)> {
+    read_chip_temps(root, |_| true)
+}
+
+// Avoid waiting on unrelated devices (e.g. NVMe and DIMMs) for the CPU
+// reading in a TUXEDO acknowledgement. The discrete GPU is read via the EC.
+fn read_chip_temps(root: &Path, include: impl Fn(&str) -> bool) -> Vec<(String, f64)> {
     let mut temps = Vec::new();
     for dir in linux::entries(root) {
         if !dir.is_dir() {
             continue;
         }
         let chip = linux::text(dir.join("name")).unwrap_or_else(|| linux::name(&dir).to_owned());
+        if !include(&chip) {
+            continue;
+        }
         let mut warmest: Option<f64> = None;
         for entry in linux::entries(&dir) {
             let name = linux::name(&entry);
@@ -253,19 +263,19 @@ fn pick(temps: &[(String, f64)], names: &[&str]) -> Option<f64> {
         })
 }
 
+const CPU_CHIPS: &[&str] = &["k10temp", "zenpower", "coretemp", "cpu_thermal", "soc_thermal"];
+const CPU_FALLBACK: &[&str] = &[
+    "acpitz", "thermal", "thinkpad", "asus", "nct6775", "it87", "dell_smm", "hp",
+];
+
 pub fn cpu_temp(temps: &[(String, f64)]) -> Option<f64> {
-    pick(
-        temps,
-        &["k10temp", "zenpower", "coretemp", "cpu_thermal", "soc_thermal"],
-    )
-    .or_else(|| {
-        pick(
-            temps,
-            &[
-                "acpitz", "thermal", "thinkpad", "asus", "nct6775", "it87", "dell_smm", "hp",
-            ],
-        )
-    })
+    pick(temps, CPU_CHIPS).or_else(|| pick(temps, CPU_FALLBACK))
+}
+
+fn read_cpu_temp(root: &Path) -> Option<f64> {
+    cpu_temp(&read_chip_temps(root, |chip| {
+        CPU_CHIPS.iter().chain(CPU_FALLBACK).any(|name| chip.contains(name))
+    }))
 }
 
 pub fn gpu_temp(temps: &[(String, f64)]) -> Option<f64> {
@@ -417,6 +427,7 @@ pub fn local_recovery_pending() -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    SoftwareAuto,
     Curve,
     Manual,
 }
@@ -424,6 +435,7 @@ enum Kind {
 impl Kind {
     fn name(self) -> &'static str {
         match self {
+            Self::SoftwareAuto => "software_auto",
             Self::Curve => "curve",
             Self::Manual => "manual",
         }
@@ -671,11 +683,16 @@ impl Session {
     }
 
     fn report_cached(&self, note: Option<&str>, refresh_tuxedo: bool) -> Value {
-        let temps = chip_temps(&self.root);
-        let gpu = match &self.uw {
-            None => gpu_temp(&temps),
-            Some(fans) if refresh_tuxedo || (self.active.is_empty() && self.pending_tuxedo_auto.is_none()) => fans.gpu_temperature(),
-            Some(_) => self.active.iter().find(|a| a.source == Source::Gpu).and_then(|a| a.temp_c),
+        let (cpu, gpu) = if let Some(fans) = &self.uw {
+            let gpu = if refresh_tuxedo || (self.active.is_empty() && self.pending_tuxedo_auto.is_none()) {
+                fans.gpu_temperature()
+            } else {
+                self.active.iter().find(|a| a.source == Source::Gpu).and_then(|a| a.temp_c)
+            };
+            (read_cpu_temp(&self.root), gpu)
+        } else {
+            let temps = chip_temps(&self.root);
+            (cpu_temp(&temps), gpu_temp(&temps))
         };
         let active_channels: serde_json::Map<String, Value> = self.active.iter().map(|active| {
             let channel = self
@@ -699,7 +716,7 @@ impl Session {
         let ec = self.ec_active.as_ref().map(|state| {
             json!({
                 "channel": format!("ec/0x{:02X}", state.profile.duty),
-                "kind": if state.kind == Kind::Curve { "curve" } else { "manual" },
+                "kind": state.kind.name(),
                 "duty": state.applied,
                 "source": state.source,
                 "temp_c": Value::Null,
@@ -715,7 +732,7 @@ impl Session {
         json!({
             "available": !self.channels.is_empty(),
             "channels": self.live_channels_with(refresh_tuxedo),
-            "cpu_temp": cpu_temp(&temps),
+            "cpu_temp": cpu,
             "gpu_temp": gpu,
             "active": active,
             "active_channels": &active_channels,
@@ -899,10 +916,9 @@ impl Session {
         if let (Source::Gpu, Some(fans)) = (source, &self.uw) {
             return fans.gpu_temperature();
         }
-        let temps = chip_temps(&self.root);
         match source {
-            Source::Cpu => cpu_temp(&temps),
-            Source::Gpu => gpu_temp(&temps),
+            Source::Cpu => read_cpu_temp(&self.root),
+            Source::Gpu => gpu_temp(&chip_temps(&self.root)),
         }
     }
 
@@ -919,6 +935,17 @@ impl Session {
         })
     }
 
+    fn software_auto_target(&self, channel: &Channel) -> Option<Active> {
+        let source = match channel.tuxedo? {
+            1 => Source::Cpu,
+            2 => Source::Gpu,
+            _ => return None,
+        };
+        let mut target = self.curve_target(channel.id.clone(), BALANCED.to_vec(), source)?;
+        target.kind = Kind::SoftwareAuto;
+        Some(target)
+    }
+
     fn take_over(&mut self, mut target: Active) -> Value {
         // TUXEDO enables one shared table, initially with BOTH duties off.
         // Prepare the other curve before touching hardware, including when a
@@ -926,8 +953,7 @@ impl Session {
         if self.active.is_empty() && self.is_tuxedo_channel(&target.id) {
             let other = self.channels.iter().find(|c| c.id != target.id && c.tuxedo.is_some())
                 .expect("TUXEDO exposes a pair");
-            let source = if other.tuxedo == Some(2) { Source::Gpu } else { Source::Cpu };
-            let Some(mut peer) = self.curve_target(other.id.clone(), BALANCED.to_vec(), source) else {
+            let Some(mut peer) = self.software_auto_target(other) else {
                 return self.fail_safe("No temperature reading for the other TUXEDO fan");
             };
             if let Err(error) = self.apply(&peer.id, peer.applied) {
@@ -990,7 +1016,7 @@ impl Session {
             Kind::Manual
         };
         let target = match kind {
-            Kind::Curve => {
+            Kind::Curve | Kind::SoftwareAuto => {
                 let Some(temp) = self.temp_for(source) else {
                     return self.fail_safe("No temperature reading available for EC curve");
                 };
@@ -1095,6 +1121,17 @@ impl Session {
                 };
                 self.take_over(target)
             }
+            Request::FanSoftwareAuto { channel } => {
+                let Some(fan) = self.channels.iter().find(|c| c.id == channel && c.tuxedo.is_some()) else {
+                    let mut report = self.report_cached(None, false);
+                    report["error"] = json!("Software Auto requires a TUXEDO fan channel");
+                    return report;
+                };
+                let Some(target) = self.software_auto_target(fan) else {
+                    return self.fail_safe("No temperature reading available for Software Auto");
+                };
+                self.take_over(target)
+            }
             Request::FanManual { channel, duty } => self.take_over(Active {
                 id: channel,
                 points: Vec::new(),
@@ -1153,7 +1190,7 @@ impl Session {
             if superseded(&active.id) {
                 continue;
             }
-            let next = if active.kind == Kind::Curve {
+            let next = if matches!(active.kind, Kind::Curve | Kind::SoftwareAuto) {
                 let Some(temp) = self.temp_for(active.source) else {
                     return Some(self.fail_safe("Fan curve lost temperature reading"));
                 };
@@ -1184,7 +1221,7 @@ impl Session {
 
         if let Some(state) = self.ec_active.clone() {
             match state.kind {
-                Kind::Curve => {
+                Kind::Curve | Kind::SoftwareAuto => {
                     if let Some(temp) = self.temp_for(state.source) {
                         if let Some(next) =
                             step_towards(state.applied, curve_duty(&state.points, temp).max(MIN_FAN_DUTY))
@@ -1683,6 +1720,7 @@ fn is_mode_request(req: &Request) -> bool {
     matches!(
         req,
         Request::FanCurve { .. }
+            | Request::FanSoftwareAuto { .. }
             | Request::FanManual { .. }
             | Request::FanRestore
             | Request::FanStop
@@ -1691,7 +1729,8 @@ fn is_mode_request(req: &Request) -> bool {
 
 fn req_group(req: &Request) -> Option<u8> {
     match req {
-        Request::FanCurve { .. } | Request::FanManual { .. } | Request::FanRestore => Some(1),
+        Request::FanSoftwareAuto { .. } | Request::FanCurve { .. }
+        | Request::FanManual { .. } | Request::FanRestore => Some(1),
         Request::FanEcApply { .. } | Request::FanEcRestore => Some(2),
         Request::FanEcDump => Some(3),
         Request::FanStatus => Some(4),
@@ -1701,9 +1740,9 @@ fn req_group(req: &Request) -> Option<u8> {
 
 fn request_channel(request: &Request) -> Option<&str> {
     match request {
-        Request::FanCurve { channel, enabled: true, .. } | Request::FanManual { channel, .. } => {
-            Some(channel)
-        }
+        Request::FanSoftwareAuto { channel }
+        | Request::FanCurve { channel, enabled: true, .. }
+        | Request::FanManual { channel, .. } => Some(channel),
         _ => None,
     }
 }

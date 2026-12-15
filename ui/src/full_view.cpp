@@ -613,31 +613,13 @@ void FullView::build() {
         // Built-in Laptop Fans
         auto* fan_card = sec_cooling_->add<Card>(pal, i18n_->t("Built-in Fans"));
         auto* btn_fan_apply = fan_card->header_right()->add<Button>(pal, i18n_->t("Apply"), ButtonVariant::Primary);
-        btn_fan_apply->set_on_click([this]() {
-            std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
-            if (state_->fan_mode == "auto" && act_.fan_auto) {
-                act_.fan_auto();
-            } else if (state_->fan_mode == "curve" && act_.fan_curve) {
-                act_.fan_curve(ch, state_->fan_source, state_->fan_points, true);
-            } else if (state_->fan_mode == "manual" && act_.fan_manual) {
-                act_.fan_manual(ch, state_->fan_manual_duty, true);
-            }
-        });
-        pill_fan_ = fan_card->header_right()->add<Pill>(pal, "Auto", PillKind::Muted);
-
-        seg_fan_mode_ = fan_card->body()->add<SegmentedBar>(pal, std::vector<std::pair<std::string, std::string>>{
-            {"auto", i18n_->t("Auto (BIOS)")},
-            {"curve", i18n_->t("Curve")},
-            {"manual", i18n_->t("Manual")}
-        }, true, true);
+        btn_fan_apply->set_on_click([this]() { act_.apply_fan_mode(*state_); });
+        pill_fan_ = fan_card->header_right()->add<Pill>(pal, i18n_->t("BIOS Auto"), PillKind::Muted);
+        seg_fan_mode_ = fan_card->body()->add<SegmentedBar>(pal, fan_mode_options(*state_, *i18n_), true, false);
         seg_fan_mode_->set_on_change([this](const std::string& sid) {
             if (syncing_) return;
             state_->fan_mode = sid;
-            std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
-            if (sid == "auto" && act_.fan_auto) act_.fan_auto();
-            else if (sid == "curve" && act_.fan_curve) act_.fan_curve(ch, state_->fan_source, state_->fan_points, true);
-            else if (sid == "manual" && act_.fan_manual) act_.fan_manual(ch, state_->fan_manual_duty, true);
-            refresh();
+            act_.apply_fan_mode(*state_);
             if (act_.notify_draft_changed) act_.notify_draft_changed();
         });
 
@@ -2120,18 +2102,19 @@ void FullView::refresh() {
 
     // Built-in Fans
     std::string fmode = state_->fan_mode.empty() ? "auto" : state_->fan_mode;
-    seg_fan_mode_->set_active(fmode, false);
+    seg_fan_mode_->set_options(fan_mode_options(*state_, *i18n_), fmode);
+    seg_fan_mode_->set_tooltip(state_->fan_channel.rfind("tuxedo/", 0) == 0
+        ? i18n_->t("Software Auto uses the Balanced curve for this fan. BIOS Auto returns both fans to firmware.") : "");
     seg_fan_src_->set_active(state_->fan_source, false);
-    std::string active_kind = state_->selected_active_fan()["kind"].as_str("auto");
     int live_duty = state_->live_fan_duty();
     if (auto* status = state_->fan_restore_status()) {
         pill_fan_->set_pill(i18n_->t(status), state_->fan["restore_failed"].as_bool() ? PillKind::Danger : PillKind::Warn);
-    } else if (fmode != active_kind && state_->fan["available"].as_bool()) {
-        std::snprintf(buf, sizeof(buf), "%s · %s", fmode.c_str(), i18n_->t("Applying..."));
+    } else if (!state_->fan_mode_confirmed() && state_->fan["available"].as_bool()) {
+        std::snprintf(buf, sizeof(buf), "%s · %s", fan_mode_label(fmode, *i18n_), i18n_->t("Applying..."));
         pill_fan_->set_pill(buf, PillKind::Warn);
     } else {
         int fduty = (fmode == "manual") ? state_->fan_manual_duty : live_duty;
-        std::snprintf(buf, sizeof(buf), "%s · %d%%", fmode.c_str(), fduty);
+        std::snprintf(buf, sizeof(buf), "%s · %d%%", fan_mode_label(fmode, *i18n_), fduty);
         pill_fan_->set_pill(buf, fmode == "auto" ? PillKind::Muted : PillKind::Good);
     }
 

@@ -328,11 +328,81 @@ void test_two_fan_state() {
     st.sync_selected_fan(true);
     CHECK(st.fan_mode == "manual" && st.fan_manual_duty == 65);
     CHECK(st.live_fan_duty() == 40);
+    CHECK(st.fan_mode_confirmed());
+    st.fan_manual_duty = 41;
+    CHECK(!st.fan_mode_confirmed());
+    rc::I18n i18n;
+    i18n.zh = true;
+    auto modes = rc::fan_mode_options(st, i18n);
+    CHECK(modes.size() == 4 && modes.front().second == "软件自动" && modes.back().second == "BIOS 自动");
+    st.fan_mode = "software_auto";
+    CHECK(!st.fan_mode_confirmed());
+    st.fan["active_channels"][st.fan_channel]["kind"] = "software_auto";
+    st.sync_selected_fan(true);
+    CHECK(st.fan_mode_confirmed() && st.fan_manual_duty == 41 && st.fan_points.size() == 2);
+    st.fan_channel = "hwmon0/pwm1";
+    CHECK(rc::fan_mode_options(st, i18n).size() == 3);
     CHECK(!st.fan_restore_status());
     st.fan["restoring"] = true;
     CHECK(std::string(st.fan_restore_status()) == "Restoring...");
     st.fan["restore_failed"] = true;
     CHECK(std::string(st.fan_restore_status()) == "Restore failed");
+}
+
+void test_fan_mode_clicks() {
+    rc::AppState st;
+    st.fan_channel = "tuxedo/fan1";
+    st.fan_mode = "manual";
+    st.fan_manual_duty = 41;
+    rc::I18n i18n;
+    rc::ThemeEngine theme;
+    theme.apply("dark", "#0A84FF");
+    std::vector<std::string> sent;
+    rc::AppActions act;
+    act.fan_auto = [&]() { sent.push_back("bios"); };
+    act.fan_software_auto = [&](const std::string& ch) {
+        CHECK(ch == st.fan_channel);
+        sent.push_back("software_auto");
+    };
+    act.fan_curve = [&](const std::string& ch, const std::string&, const std::vector<rc::CurvePt>&, bool immediate) {
+        CHECK(ch == st.fan_channel && immediate);
+        sent.push_back("curve");
+    };
+    act.fan_manual = [&](const std::string& ch, int duty, bool immediate) {
+        CHECK(ch == st.fan_channel && duty == 41 && immediate);
+        sent.push_back("manual");
+    };
+    rc::WindowRoot root(theme.palette_ptr(), nullptr);
+    rc::FullView view(&st, &i18n, &theme, act);
+    root.set_content(view.take_widget());
+    view.refresh();
+    root.handle_resize(1120, 760, 1.0);
+    root.relayout_now();
+    auto find_fan_bar = [](auto& self, rc::Widget* w) -> rc::SegmentedBar* {
+        if (auto* card = dynamic_cast<rc::Card*>(w)) {
+            if (card->title_label()->text() == "Built-in Fans") {
+                for (const auto& child : card->body()->children()) {
+                    if (auto* bar = dynamic_cast<rc::SegmentedBar*>(child.get())) return bar;
+                }
+            }
+        }
+        for (const auto& child : w->children()) {
+            if (auto* bar = self(self, child.get())) return bar;
+        }
+        return nullptr;
+    };
+    auto* bar = find_fan_bar(find_fan_bar, view.widget());
+    CHECK(bar != nullptr);
+    if (!bar) return;
+    for (double fraction : {0.16, 0.63, 0.42, 0.63, 0.89}) {
+        const auto rect = bar->bounds();
+        double x = rect.x + rect.w * fraction, y = rect.y + rect.h / 2;
+        root.handle_pointer_button(x, y, rc::MouseLeft, true, 1);
+        root.handle_pointer_button(x, y, rc::MouseLeft, false, 2);
+        view.refresh();
+        root.relayout_now();
+    }
+    CHECK(sent == std::vector<std::string>({"software_auto", "manual", "curve", "manual", "bios"}));
 }
 
 void test_fan_curve_widget() {
@@ -1072,6 +1142,7 @@ int main() {
     test_state();
     test_text_engine_lazy_cjk_and_metrics();
     test_two_fan_state();
+    test_fan_mode_clicks();
     test_fan_curve_widget();
     test_ui_layout_hittest_and_scroll_guard();
     test_ipc_socket_path_env();

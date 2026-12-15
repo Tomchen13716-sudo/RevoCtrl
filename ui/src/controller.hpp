@@ -31,8 +31,17 @@ struct AppActions {
     std::function<void(const std::string& id)> delete_preset;
 
     std::function<void()> fan_auto;
+    std::function<void(const std::string& channel)> fan_software_auto;
     std::function<void(const std::string& channel, int duty, bool immediate)> fan_manual;
     std::function<void(const std::string& channel, const std::string& source, const std::vector<CurvePt>& pts, bool immediate)> fan_curve;
+    void apply_fan_mode(const AppState& st) const {
+        const auto ch = st.fan_channel.empty() ? "tuxedo/fan1" : st.fan_channel;
+        if (st.fan_mode == "auto" && fan_auto) fan_auto();
+        else if (st.fan_mode == "software_auto" && fan_software_auto) fan_software_auto(ch);
+        else if (st.fan_mode == "curve" && fan_curve) fan_curve(ch, st.fan_source, st.fan_points, true);
+        else if (st.fan_mode == "manual" && fan_manual) fan_manual(ch, st.fan_manual_duty, true);
+    }
+
     std::function<void()> fan_ec_dump;
     std::function<void(const std::string& cfg, const std::string& mode, const std::vector<CurvePt>& pts, const std::string& src, int duty)> fan_ec_apply;
     std::function<void()> fan_ec_restore;
@@ -57,5 +66,23 @@ struct AppActions {
     std::function<void(const std::string& msg, bool is_error)> show_toast;
     std::function<void(std::vector<int> pids, int nice_val, const std::string& label)> elevate_priority;
 };
+
+inline const char* fan_mode_label(const std::string& mode, const I18n& i18n) {
+    if (mode == "software_auto") return i18n.t("Software Auto");
+    if (mode == "manual") return i18n.t("Manual");
+    if (mode == "curve") return i18n.t("Curve");
+    return i18n.t("BIOS Auto");
+}
+
+inline std::vector<std::pair<std::string, std::string>> fan_mode_options(const AppState& st, const I18n& i18n) {
+    std::vector<std::pair<std::string, std::string>> options;
+    if (st.fan_channel.rfind("tuxedo/", 0) == 0) {
+        options.emplace_back("software_auto", fan_mode_label("software_auto", i18n));
+    }
+    for (const char* id : {"curve", "manual", "auto"}) {
+        options.emplace_back(id, fan_mode_label(id, i18n));
+    }
+    return options;
+}
 
 } // namespace rc

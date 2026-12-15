@@ -1601,7 +1601,9 @@ impl Daemon {
                 let channel = fan_cfg.get("channel").and_then(Value::as_str).unwrap_or("tuxedo/fan1");
                 if takeover {
                     let mode = fan_cfg.get("mode").and_then(Value::as_str).unwrap_or("curve");
-                    let req = if mode == "manual" {
+                    let req = if mode == "software_auto" {
+                        json!({"action": "fan_software_auto", "channel": channel})
+                    } else if mode == "manual" {
                         json!({"action": "fan_manual", "channel": channel, "duty": fan_cfg.get("duty").and_then(Value::as_u64).unwrap_or(45)})
                     } else {
                         json!({
@@ -2193,7 +2195,11 @@ fn main() -> ExitCode {
                 } else if st.fan_state["restoring"] == true {
                     if zh { "恢复中" } else { "restoring" }
                 } else {
-                    st.fan_state["active"]["kind"].as_str().unwrap_or("auto")
+                    match st.fan_state["active"]["kind"].as_str() {
+                        Some("software_auto") => if zh { "软件自动" } else { "Software Auto" },
+                        Some(kind) => kind,
+                        None => "auto",
+                    }
                 };
                 let status_line = match (zh, cpu_t) {
                     (true, Some(c)) => format!("CPU {:.0}°C · dGPU {} · 风扇 {}", c, gpu, fan_mode),

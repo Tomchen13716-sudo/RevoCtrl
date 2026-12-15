@@ -72,7 +72,7 @@ fn first_takeover_drives_both_fans_and_preserves_separate_targets() {
     assert_eq!(driver.read_duties(), (47, 82));
     assert_eq!(report["active"]["channel"], "tuxedo/fan1");
     let gpu = &report["active_channels"]["tuxedo/fan2"];
-    assert_eq!(gpu["kind"], "curve");
+    assert_eq!(gpu["kind"], "software_auto");
     assert_eq!(gpu["source"], "gpu");
     assert_eq!(gpu["temp_c"], 80.0);
     driver.0.lock().unwrap().gpu_temp = Some(50.0);
@@ -252,5 +252,52 @@ fn request_during_sensor_read_skips_stale_write_only_on_that_channel() {
     });
     assert_eq!(driver.0.lock().unwrap().writes, vec![(1, 65)]);
     session.restore_all();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn software_auto_and_curve_to_manual_keep_the_table_and_the_peer() {
+    let (mut session, driver, root) = setup("tuxedo-software-auto");
+    let cpu = "tuxedo/fan1";
+    let gpu = "tuxedo/fan2";
+    let auto = || Request::FanSoftwareAuto { channel: cpu.into() };
+    let report = session.handle(auto());
+    assert_eq!(report["active_channels"][cpu]["kind"], "software_auto");
+    assert_eq!(report["active_channels"][gpu]["kind"], "software_auto");
+    assert_eq!(driver.read_duties(), (52, 82));
+    session.handle(manual(2, 63));
+    for mode in [auto(), Request::FanCurve {
+        channel: cpu.into(), points: BALANCED.to_vec(), source: Source::Cpu, enabled: true,
+    }] {
+        session.handle(mode);
+        driver.0.lock().unwrap().writes.clear();
+        let report = session.handle(manual(1, 41));
+        assert_eq!(report["active"]["kind"], "manual");
+        assert_eq!(driver.read_duties(), (41, 63));
+        let d = driver.0.lock().unwrap();
+        assert_eq!(d.writes, [(1, 41)]);
+        assert_eq!(d.restores, 0);
+    }
+    let batch = coalesce_requests(vec![auto(), manual(2, 64), manual(1, 45)]);
+    assert_eq!(batch.len(), 2);
+    assert!(matches!(batch[1], Request::FanManual { duty: 45, .. }));
+    session.handle(Request::FanRestore);
+    session.restore_all();
+    assert_eq!(driver.0.lock().unwrap().restores, 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn software_auto_does_not_fall_back_to_igpu_or_accept_unknown_channels() {
+    let (mut session, driver, root) = setup("tuxedo-software-sensors");
+    session.handle(manual(1, 45));
+    let auto = |id: &str| Request::FanSoftwareAuto { channel: id.into() };
+    let report = session.handle(auto("hwmon0/pwm1"));
+    assert!(report["error"].is_string());
+    assert_eq!(driver.read_duties(), (45, 82));
+    driver.0.lock().unwrap().gpu_temp = None;
+    let report = session.handle(auto("tuxedo/fan2"));
+    assert!(report["error"].is_string());
+    assert_eq!(driver.0.lock().unwrap().restores, 1);
     fs::remove_dir_all(root).unwrap();
 }

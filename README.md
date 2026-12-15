@@ -188,10 +188,10 @@ A ~490px macOS-inspired single-column quick panel ideal for everyday switching: 
   <img src="docs/screenshots/card-fans.png" alt="Built-in Fans and EC Calibration" width="540" />
 </p>
 
-- Three modes: **Auto (BIOS)**, **Custom Curve**, and **Manual Duty**.
+- On TUXEDO laptops, **Software Auto** follows the built-in Balanced curve for the selected fan. After the first takeover, switching between Software Auto, **Curve** and **Manual** keeps the driver’s fan table active. Returning from **BIOS Auto** may require several seconds to rebuild it.
 - Independent **CPU Fan** and **GPU Fan** curve editing with selectable **Temp Source** (`CPU` or `GPU`), interactive draggable control points, live temperature crosshair, and one-click presets (**Quiet**, **Balanced**, **Performance**).
 - When udev permissions allow, RevoCtrl uses `/dev/tuxedo_io` directly. TUXEDO switches both fans into custom control together. When you first select Manual or Curve, the other fan starts on the **Balanced** curve for its own temperature source. You can then adjust it independently. GPU curves use the discrete GPU temperature reported by the EC. If a required sensor disappears or a write fails, RevoCtrl tries to return both fans to firmware control.
-- **Auto (BIOS)** applies to both fans. While the UI shows *Restoring...*, the handoff is still pending. The daemon attempts to restore control on normal exit. After a crash, recovery runs when the next fan session opens and reads the saved recovery record.
+- **BIOS Auto** applies to both fans. While the UI shows *Restoring...*, the handoff is still pending. The daemon attempts to restore control on normal exit. After a crash, recovery runs when the next fan session opens and reads the saved recovery record.
 - Expand **EC Calibration (Advanced)** for advanced EC register inspection/configuration (requires root-owned `/etc/revo-ctrl/fan-ec`).
 
 ### 6. External Liquid Cooler (Bluetooth LE)

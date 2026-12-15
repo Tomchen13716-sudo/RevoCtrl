@@ -269,23 +269,11 @@ void CompactView::build() {
         auto* card = root_->add<Card>(pal, i18n_->t("Cooling"));
         pill_fan_ = card->header_right()->add<Pill>(pal, i18n_->t("Auto"), PillKind::Muted);
 
-        auto seg_fm_owned = std::make_unique<SegmentedBar>(pal, std::vector<std::pair<std::string, std::string>>{
-            {"auto", i18n_->t("Auto")},
-            {"curve", i18n_->t("Curve")},
-            {"manual", i18n_->t("Manual")}
-        }, true, true);
-        seg_fan_mode_ = add_kv_row(card->body(), pal, i18n_->t("Built-in Fans"), std::move(seg_fm_owned));
+        seg_fan_mode_ = card->body()->add<SegmentedBar>(pal, fan_mode_options(*state_, *i18n_), true, false);
         seg_fan_mode_->set_on_change([this](const std::string& sid) {
             if (syncing_) return;
             state_->fan_mode = sid;
-            std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
-            if (sid == "auto") {
-                if (act_.fan_auto) act_.fan_auto();
-            } else if (sid == "curve") {
-                if (act_.fan_curve) act_.fan_curve(ch, state_->fan_source, state_->fan_points, true);
-            } else {
-                if (act_.fan_manual) act_.fan_manual(ch, state_->fan_manual_duty, true);
-            }
+            act_.apply_fan_mode(*state_);
             if (act_.notify_draft_changed) act_.notify_draft_changed();
         });
 
@@ -774,14 +762,16 @@ void CompactView::refresh() {
 
     // Fan
     std::string fmode = state_->fan_mode.empty() ? "auto" : state_->fan_mode;
-    seg_fan_mode_->set_active(fmode, false);
+    seg_fan_mode_->set_options(fan_mode_options(*state_, *i18n_), fmode);
+    seg_fan_mode_->set_tooltip(state_->fan_channel.rfind("tuxedo/", 0) == 0
+        ? i18n_->t("Software Auto uses the Balanced curve for this fan. BIOS Auto returns both fans to firmware.") : "");
     int live_duty = state_->live_fan_duty();
     int fduty = (fmode == "manual") ? state_->fan_manual_duty : live_duty;
-    std::snprintf(buf, sizeof(buf), "%s · %d%%", fmode.c_str(), fduty);
+    std::snprintf(buf, sizeof(buf), "%s · %d%%", fan_mode_label(fmode, *i18n_), fduty);
     if (auto* status = state_->fan_restore_status()) {
         pill_fan_->set_pill(i18n_->t(status), state_->fan["restore_failed"].as_bool() ? PillKind::Danger : PillKind::Warn);
     } else if (state_->fan["available"].as_bool() &&
-               fmode != state_->selected_active_fan()["kind"].as_str("auto")) {
+               !state_->fan_mode_confirmed()) {
         pill_fan_->set_pill(i18n_->t("Applying..."), PillKind::Warn);
     } else {
         pill_fan_->set_pill(buf, fmode == "auto" ? PillKind::Muted : PillKind::Good);
