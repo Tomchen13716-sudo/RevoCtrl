@@ -307,6 +307,34 @@ void test_text_engine_lazy_cjk_and_metrics() {
     te.clear_cache();
 }
 
+void test_two_fan_state() {
+    rc::AppState st;
+    st.telemetry = rc::Json::parse(R"({"temperatures":[{"chip":"amdgpu","celsius":34}]})");
+    st.fan = rc::Json::parse(R"({
+        "active":{"channel":"tuxedo/fan1","kind":"manual","duty":65},
+        "active_channels":{
+            "tuxedo/fan1":{"kind":"manual","duty":65},
+            "tuxedo/fan2":{"kind":"curve","source":"gpu","temp_c":80,
+                           "points":[{"c":35,"duty":30},{"c":80,"duty":82}]}
+        },
+        "channels":[{"id":"tuxedo/fan1","duty":40},{"id":"tuxedo/fan2","duty":82}]
+    })");
+    st.fan_channel = "tuxedo/fan2";
+    st.sync_selected_fan(true);
+    CHECK(st.fan_mode == "curve" && st.fan_source == "gpu");
+    CHECK(st.fan_points.size() == 2 && st.fan_points[1].duty == 82);
+    CHECK(st.fan_curve_temp() == 80.0);
+    st.fan_channel = "tuxedo/fan1";
+    st.sync_selected_fan(true);
+    CHECK(st.fan_mode == "manual" && st.fan_manual_duty == 65);
+    CHECK(st.live_fan_duty() == 40);
+    CHECK(!st.fan_restore_status());
+    st.fan["restoring"] = true;
+    CHECK(std::string(st.fan_restore_status()) == "Restoring...");
+    st.fan["restore_failed"] = true;
+    CHECK(std::string(st.fan_restore_status()) == "Restore failed");
+}
+
 void test_fan_curve_widget() {
     rc::ThemeEngine theme;
     theme.apply("dark", "#0A84FF");
@@ -1043,6 +1071,7 @@ int main() {
     test_i18n();
     test_state();
     test_text_engine_lazy_cjk_and_metrics();
+    test_two_fan_state();
     test_fan_curve_widget();
     test_ui_layout_hittest_and_scroll_guard();
     test_ipc_socket_path_env();

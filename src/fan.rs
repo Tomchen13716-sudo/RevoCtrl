@@ -4,6 +4,8 @@
 //! 3. Fallback `ec_sys` debugfs EC RAM registers
 
 mod recovery;
+#[cfg(test)]
+mod tuxedo_tests;
 
 use crate::{fan_ec, linux, tuxedo};
 use recovery::{Journal, Snapshot};
@@ -26,6 +28,14 @@ use std::{
 
 const PWM_MAX: f64 = 255.0;
 const MIN_FAN_DUTY: u8 = 25;
+// Same Balanced preset as the built-in fan editor.
+const BALANCED: [Point; 5] = [
+    Point { c: 35, duty: 30 },
+    Point { c: 50, duty: 40 },
+    Point { c: 65, duty: 58 },
+    Point { c: 80, duty: 82 },
+    Point { c: 92, duty: 100 },
+];
 /// Poll interval of the fan session loop.
 const TICK: Duration = Duration::from_millis(1_000);
 /// Manual duty must be re-written this often so the EC firmware curve does not
@@ -191,8 +201,7 @@ fn scan_at(root: &Path) -> Vec<Channel> {
     found
 }
 
-fn tuxedo_channels(fans: &tuxedo::Fans) -> Vec<Channel> {
-    let (duty1, duty2) = fans.read_duties();
+fn tuxedo_channels((duty1, duty2): (u8, u8)) -> Vec<Channel> {
     [(1u8, duty1), (2u8, duty2)]
         .into_iter()
         .map(|(index, duty)| Channel {
@@ -349,7 +358,7 @@ fn status_at(root: &Path) -> Value {
 
 fn status_with(root: &Path, uw: Option<tuxedo::Fans>) -> Value {
     let channels = match &uw {
-        Some(fans) => tuxedo_channels(fans),
+        Some(fans) => tuxedo_channels(fans.read_duties()),
         None => scan_at(root),
     };
     let temps = chip_temps(root);
@@ -358,7 +367,7 @@ fn status_with(root: &Path, uw: Option<tuxedo::Fans>) -> Value {
         "available": !channels.is_empty(),
         "channels": channels.iter().map(channel_json).collect::<Vec<_>>(),
         "cpu_temp": cpu_temp(&temps),
-        "gpu_temp": gpu_temp(&temps),
+        "gpu_temp": uw.as_ref().map_or_else(|| gpu_temp(&temps), |fans| fans.gpu_temperature()),
         "ec": if channels.is_empty() { json!({"present": ec_present, "path": fan_ec::EC_IO}) } else { Value::Null },
         "tuxedo": match &uw {
             Some(_) => json!({"present": true, "device": tuxedo::DEVICE}),
@@ -429,6 +438,7 @@ struct Active {
     points: Vec<Point>,
     source: Source,
     kind: Kind,
+    temp_c: Option<f64>,
     applied: u8,
     last_assert: Instant,
 }
@@ -445,6 +455,31 @@ struct EcActive {
     last_assert: Instant,
 }
 
+trait TuxedoControl: Send {
+    fn read_duties(&self) -> (u8, u8);
+    fn gpu_temperature(&self) -> Option<f64>;
+    fn set_channel_duty(&self, channel: u8, duty: u8) -> Result<(), String>;
+    fn auto(&self) -> Result<(), String>;
+}
+
+impl TuxedoControl for tuxedo::Fans {
+    fn read_duties(&self) -> (u8, u8) {
+        self.read_duties()
+    }
+
+    fn gpu_temperature(&self) -> Option<f64> {
+        self.gpu_temperature()
+    }
+
+    fn set_channel_duty(&self, channel: u8, duty: u8) -> Result<(), String> {
+        self.set_channel_duty(channel, duty)
+    }
+
+    fn auto(&self) -> Result<(), String> {
+        self.auto()
+    }
+}
+
 pub struct Session {
     root: PathBuf,
     channels: Vec<Channel>,
@@ -452,7 +487,7 @@ pub struct Session {
     active: Vec<Active>,
     ec: Option<fan_ec::Ec>,
     ec_active: Option<EcActive>,
-    uw: Option<tuxedo::Fans>,
+    uw: Option<Box<dyn TuxedoControl>>,
     cached_tuxedo_duties: Option<(u8, u8)>,
     tuxedo_needs_auto: bool,
     pending_tuxedo_auto: Option<Instant>,
@@ -514,11 +549,11 @@ impl Session {
         }
     }
 
-    fn with_tuxedo(root: &Path, fans: tuxedo::Fans) -> Self {
-        let channels = tuxedo_channels(&fans);
+    fn with_tuxedo(root: &Path, fans: impl TuxedoControl + 'static) -> Self {
+        let channels = tuxedo_channels(fans.read_duties());
         let mut session = Self::new(root, channels);
         session.cached_tuxedo_duties = Some((session.channels[0].duty, session.channels[1].duty));
-        session.uw = Some(fans);
+        session.uw = Some(Box::new(fans));
         session
     }
 
@@ -622,8 +657,12 @@ impl Session {
                 } else if let Some(raw) = number(&channel.pwm) {
                     value["duty"] = json!(percent(raw));
                 }
-                value["mode"] = json!(self.active.iter().find(|active| active.id == channel.id)
-                    .map_or("auto", |active| active.kind.name()));
+                value["mode"] = json!(if self.retry_restore || self.pending_tuxedo_auto.is_some() {
+                    "restoring"
+                } else {
+                    self.active.iter().find(|active| active.id == channel.id)
+                        .map_or("auto", |active| active.kind.name())
+                });
                 value
             })
             .collect()
@@ -635,6 +674,11 @@ impl Session {
 
     fn report_cached(&self, note: Option<&str>, refresh_tuxedo: bool) -> Value {
         let temps = chip_temps(&self.root);
+        let gpu = match &self.uw {
+            None => gpu_temp(&temps),
+            Some(fans) if refresh_tuxedo || self.active.is_empty() => fans.gpu_temperature(),
+            Some(_) => self.active.iter().find(|a| a.source == Source::Gpu).and_then(|a| a.temp_c),
+        };
         let active_channels: serde_json::Map<String, Value> = self.active.iter().map(|active| {
             let channel = self
                 .channels
@@ -646,14 +690,10 @@ impl Session {
                 "duty": active.applied,
                 "source": active.source,
                 "points": active.points,
-                "temp_c": channel
+                "temp_c": active.temp_c.or_else(|| channel
                     .and_then(|channel| channel.temp.as_ref())
                     .and_then(|path| number(path))
-                    .map(|milli| milli as f64 / 1000.0)
-                    .or_else(|| match active.source {
-                        Source::Cpu => cpu_temp(&temps),
-                        Source::Gpu => gpu_temp(&temps),
-                    }),
+                    .map(|milli| milli as f64 / 1000.0)),
                 "rpm": channel.and_then(|channel| channel.rpm.as_ref()).and_then(|path| number(path)),
             }))
         }).collect();
@@ -678,9 +718,11 @@ impl Session {
             "available": !self.channels.is_empty(),
             "channels": self.live_channels_with(refresh_tuxedo),
             "cpu_temp": cpu_temp(&temps),
-            "gpu_temp": gpu_temp(&temps),
+            "gpu_temp": gpu,
             "active": active,
             "active_channels": &active_channels,
+            "restoring": self.retry_restore || self.pending_tuxedo_auto.is_some(),
+            "restore_failed": self.retry_restore,
             "ec_ready": self.ec.is_some(),
             "ec": ec,
             "note": note.unwrap_or_default(),
@@ -705,7 +747,7 @@ impl Session {
         let channel = self.channels.iter().find(|channel| channel.id == id)
             .ok_or_else(|| "Unknown fan channel".to_owned())?;
         if let Some(index) = channel.tuxedo {
-            if self.active.is_empty() && self.pending_tuxedo_auto.is_none() {
+            if !self.tuxedo_needs_auto {
                 self.save_snapshot(&Snapshot::Tuxedo)?;
             }
             let fans = self.uw.as_ref().ok_or_else(|| "tuxedo_io handle closed".to_owned())?;
@@ -759,7 +801,9 @@ impl Session {
         } else {
             "previous fan settings restored"
         };
-        self.report_cached(Some(&format!("{reason}: {status}")), false)
+        let mut report = self.report_cached(Some(&format!("{reason}: {status}")), false);
+        report["error"] = report["note"].clone();
+        report
     }
 
     pub fn restore_all(&mut self) {
@@ -774,6 +818,7 @@ impl Session {
             if let Some(fans) = self.uw.as_ref() {
                 if fans.auto().is_ok() {
                     self.tuxedo_needs_auto = false;
+                    self.cached_tuxedo_duties = Some(fans.read_duties());
                 }
             }
         }
@@ -792,7 +837,7 @@ impl Session {
         let temps = chip_temps(&self.root);
         let max_temp = cpu_temp(&temps)
             .into_iter()
-            .chain(gpu_temp(&temps))
+            .chain(self.uw.as_ref().and_then(|fans| fans.gpu_temperature()))
             .fold(0.0_f64, f64::max);
         can_defer_tuxedo_auto(duty, max_temp)
     }
@@ -850,6 +895,11 @@ impl Session {
     }
 
     fn temp_for(&self, source: Source) -> Option<f64> {
+        // On hybrid laptops the only GPU in hwmon may be the integrated one.
+        // Never silently change sensors when the discrete GPU reading is lost.
+        if let (Source::Gpu, Some(fans)) = (source, &self.uw) {
+            return fans.gpu_temperature();
+        }
         let temps = chip_temps(&self.root);
         match source {
             Source::Cpu => cpu_temp(&temps),
@@ -857,26 +907,47 @@ impl Session {
         }
     }
 
-    fn take_over(
-        &mut self,
-        id: &str,
-        kind: Kind,
-        points: Vec<Point>,
-        source: Source,
-        duty: u8,
-    ) -> Value {
-        let duty = duty.clamp(MIN_FAN_DUTY, 100);
-        let previous = self.active.iter().position(|active| active.id == id);
+    fn curve_target(&self, id: String, points: Vec<Point>, source: Source) -> Option<Active> {
+        let temp = self.temp_for(source)?;
+        Some(Active {
+            id,
+            applied: curve_duty(&points, temp).max(MIN_FAN_DUTY),
+            points,
+            source,
+            kind: Kind::Curve,
+            temp_c: Some(temp),
+            last_assert: Instant::now(),
+        })
+    }
+
+    fn take_over(&mut self, mut target: Active) -> Value {
+        // TUXEDO enables one shared table, initially with BOTH duties off.
+        // Prepare the other curve before touching hardware, including when a
+        // quick takeover cancels a deferred return to firmware control.
+        if self.active.is_empty() && self.is_tuxedo_channel(&target.id) {
+            let other = self.channels.iter().find(|c| c.id != target.id && c.tuxedo.is_some())
+                .expect("TUXEDO exposes a pair");
+            let source = if other.tuxedo == Some(2) { Source::Gpu } else { Source::Cpu };
+            let Some(mut peer) = self.curve_target(other.id.clone(), BALANCED.to_vec(), source) else {
+                return self.fail_safe("No temperature reading for the other TUXEDO fan");
+            };
+            if let Err(error) = self.apply(&peer.id, peer.applied) {
+                return self.fail_safe(&error);
+            }
+            peer.last_assert = Instant::now();
+            self.active.push(peer);
+        }
+        let previous = self.active.iter().position(|active| active.id == target.id);
         let last_assert = previous.and_then(|index| {
             let active = &self.active[index];
-            (self.effective_duty_matches(id, active.applied, duty)
+            (self.effective_duty_matches(&target.id, active.applied, target.applied)
                 && active.last_assert.elapsed() < KEEPALIVE)
                 .then_some(active.last_assert)
         });
-        let last_assert = match last_assert {
+        target.last_assert = match last_assert {
             Some(when) => when,
             None => {
-                if let Err(error) = self.apply(id, duty) {
+                if let Err(error) = self.apply(&target.id, target.applied) {
                     return self.fail_safe(&error);
                 }
                 Instant::now()
@@ -885,7 +956,7 @@ impl Session {
         if let Some(index) = previous {
             self.active.remove(index);
         }
-        self.active.push(Active { id: id.to_owned(), points, source, kind, applied: duty, last_assert });
+        self.active.push(target);
         self.report_cached(None, false)
     }
 
@@ -992,10 +1063,13 @@ impl Session {
                 }
                 self.report_cached(None, false)
             }
-            Request::FanRestore => {
+            Request::FanRestore | Request::FanCurve { enabled: false, .. } => {
                 let refreshed = self.restore_user_auto();
                 if self.retry_restore {
                     return self.report_cached(Some("Fan restoration failed"), false);
+                }
+                if self.pending_tuxedo_auto.is_some() {
+                    return self.report_cached(Some("Returning both fans to BIOS control"), false);
                 }
                 if refreshed {
                     if let Some(fans) = self.uw.as_ref() {
@@ -1008,34 +1082,26 @@ impl Session {
                 channel,
                 points,
                 source,
-                enabled,
+                enabled: true,
             } => {
-                if !enabled {
-                    let refreshed = self.restore_user_auto();
-                    if self.retry_restore {
-                        return self.report_cached(Some("Fan restoration failed"), false);
-                    }
-                    if refreshed {
-                        if let Some(fans) = self.uw.as_ref() {
-                            self.cached_tuxedo_duties = Some(fans.read_duties());
-                        }
-                    }
-                    return self.report_cached(Some("Restored automatic fan control"), false);
-                }
                 let points = normalize(points);
                 if points.len() < 2 {
                     return self.report_cached(Some("Fan curve needs at least 2 points"), false);
                 }
-                let Some(temp) = self.temp_for(source) else {
+                let Some(target) = self.curve_target(channel, points, source) else {
                     return self.fail_safe("No temperature reading available");
                 };
-                let duty = curve_duty(&points, temp);
-                self.take_over(&channel, Kind::Curve, points, source, duty)
+                self.take_over(target)
             }
-            Request::FanManual { channel, duty } => {
-                let duty = duty.min(100);
-                self.take_over(&channel, Kind::Manual, Vec::new(), Source::Cpu, duty)
-            }
+            Request::FanManual { channel, duty } => self.take_over(Active {
+                id: channel,
+                points: Vec::new(),
+                source: Source::Cpu,
+                kind: Kind::Manual,
+                temp_c: None,
+                applied: duty.clamp(MIN_FAN_DUTY, 100),
+                last_assert: Instant::now(),
+            }),
             Request::FanEcDump => match self.ec.as_mut() {
                 Some(ec) => fan_ec::dump(ec),
                 None => self.report(Some("EC channel is not open")),
@@ -1070,18 +1136,28 @@ impl Session {
     }
 
     pub fn tick(&mut self) -> Option<Value> {
+        self.tick_except(&[])
+    }
+
+    fn tick_except(&mut self, pending: &[Request]) -> Option<Value> {
         if self.retry_restore {
             self.restore_all();
             return (!self.retry_restore).then(|| self.report_cached(Some("Recovered previous fan settings"), false));
         }
         let mut update = None;
 
-        let mut duty_changed = false;
+        let mut report_changed = false;
         for (index, active) in self.active.clone().into_iter().enumerate() {
+            if pending.iter().any(|req| request_channel(req) == Some(&active.id)) {
+                continue;
+            }
             let next = if active.kind == Kind::Curve {
                 let Some(temp) = self.temp_for(active.source) else {
                     return Some(self.fail_safe("Fan curve lost temperature reading"));
                 };
+                report_changed |= active.temp_c != Some(temp)
+                    && active.source == Source::Gpu && self.uw.is_some();
+                self.active[index].temp_c = Some(temp);
                 let target = curve_duty(&active.points, temp).max(MIN_FAN_DUTY);
                 step_towards(active.applied, target)
             } else {
@@ -1094,10 +1170,10 @@ impl Session {
                 }
                 self.active[index].applied = duty;
                 self.active[index].last_assert = Instant::now();
-                duty_changed |= next.is_some();
+                report_changed |= next.is_some();
             }
         }
-        if duty_changed {
+        if report_changed {
             update = Some(self.report_cached(None, false));
         }
 
@@ -1182,10 +1258,9 @@ impl Session {
             let mut batch_iter = batch.into_iter();
             while let Some(request) = batch_iter.next() {
                 let keep_reply = matches!(request, Request::FanEcDump);
-                let resets_tick = is_mode_request(&request)
-                    || matches!(request, Request::FanEcApply { .. } | Request::FanEcRestore);
+                let was_idle = self.active.is_empty() && self.ec_active.is_none();
                 let data = self.handle(request);
-                if resets_tick {
+                if was_idle && (!self.active.is_empty() || self.ec_active.is_some()) {
                     last_tick = Instant::now();
                 }
                 if self.stop {
@@ -1198,7 +1273,7 @@ impl Session {
                 // Skip broadcasting a stale state when a newer mode/curve command
                 // already queued while EC/WMI hardware I/O was blocking.
                 let superseded = !keep_reply && pending.iter().any(is_mode_request);
-                if !superseded {
+                if !superseded || data.get("error").is_some() || data["restore_failed"] == true {
                     reply(data)?;
                 }
                 if !pending.is_empty() {
@@ -1215,14 +1290,15 @@ impl Session {
                 if let Some(data) = self.flush_pending_tuxedo_auto() {
                     reply(data)?;
                 }
-                // Keep manual/curve keepalive alive under status-polling bursts, without running
-                // a stale tick ahead of an already-queued mode change.
-                if last_tick.elapsed() >= TICK {
-                    if let Some(data) = self.tick() {
-                        reply(data)?;
-                    }
-                    last_tick = Instant::now();
+            }
+            // Edits to one fan must not indefinitely postpone the other fan's
+            // sensor checks or keepalive. Give queued global restores priority.
+            let restoring = pending.iter().any(|r| is_mode_request(r) && request_channel(r).is_none());
+            if !restoring && last_tick.elapsed() >= TICK {
+                if let Some(data) = self.tick_except(&pending) {
+                    reply(data)?;
                 }
+                last_tick = Instant::now();
             }
         }
         self.restore_all();
@@ -1844,7 +1920,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn mock_session(name: &str) -> (Session, PathBuf) {
+    pub(super) fn mock_session(name: &str) -> (Session, PathBuf) {
         let dir = std::env::temp_dir().join(format!("revo-{name}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let hw = dir.join("hwmon0");

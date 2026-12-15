@@ -120,6 +120,11 @@ impl Fans {
         )
     }
 
+    /// The EC exposes the discrete GPU sensor even when hwmon has only the iGPU.
+    pub fn gpu_temperature(&self) -> Option<f64> {
+        self.get(R_UW_FAN_TEMP2).ok().filter(|v| (1..=125).contains(v)).map(f64::from)
+    }
+
     pub fn read(&self) -> Readout {
         let mut out = Readout::default();
         out.fan1 = self.get(R_UW_FANSPEED).unwrap_or(-1);

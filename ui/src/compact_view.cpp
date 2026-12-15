@@ -181,7 +181,7 @@ void CompactView::build() {
             const auto& p = state_->pbo_draft;
             if (p.co_loaded && !p.per_core_co.empty()) {
                 Json arr = Json::array();
-                for (int v : p.per_core_co) arr.mut_arr().push_back(Json(static_cast<int64_t>(v)));
+                for (int v : p.per_core_co) arr.mut_arr().emplace_back(static_cast<int64_t>(v));
                 cfg["per_core_co"] = std::move(arr);
             } else if (p.co_loaded) {
                 cfg["all_co"] = p.all_co;
@@ -778,7 +778,11 @@ void CompactView::refresh() {
     int live_duty = state_->live_fan_duty();
     int fduty = (fmode == "manual") ? state_->fan_manual_duty : live_duty;
     std::snprintf(buf, sizeof(buf), "%s · %d%%", fmode.c_str(), fduty);
-    pill_fan_->set_pill(buf, fmode == "auto" ? PillKind::Muted : PillKind::Good);
+    if (auto* status = state_->fan_restore_status()) {
+        pill_fan_->set_pill(i18n_->t(status), state_->fan["restore_failed"].as_bool() ? PillKind::Danger : PillKind::Warn);
+    } else {
+        pill_fan_->set_pill(buf, fmode == "auto" ? PillKind::Muted : PillKind::Good);
+    }
     if (!slider_fan_duty_->is_dragging()) {
         slider_fan_duty_->set_value(state_->fan_manual_duty, false);
         std::snprintf(buf, sizeof(buf), "%d%%", state_->fan_manual_duty);

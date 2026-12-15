@@ -202,23 +202,42 @@ fn tuning_last_path() -> PathBuf {
     linux::config_dir().join("tuning-last.json")
 }
 
-fn load_tuning_last() -> io::Result<Option<Value>> {
-    let text = match fs::read_to_string(tuning_last_path()) {
+fn load_tuning_last(path: &Path) -> io::Result<Option<Value>> {
+    let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
     let val: Value = serde_json::from_str(&text)?;
     let config = val.as_object().ok_or_else(|| io::Error::other("Expected a tuning object"))?;
+    // Reject malformed nested values before the restore and merge paths use them.
+    tuning::Request::deserialize(&val)?;
     Ok((!config.is_empty()).then_some(val))
 }
 
-fn save_tuning_last(cfg: &Value) -> io::Result<()> {
-    let path = tuning_last_path();
+fn save_tuning_last(path: &Path, cfg: &Value) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    linux::write_atomic(&path, |file| Ok(serde_json::to_writer_pretty(file, cfg)?))
+    linux::write_atomic(path, |file| Ok(serde_json::to_writer_pretty(file, cfg)?))
+}
+
+fn persist_tuning_apply(
+    path: &Path,
+    previous: Option<Value>,
+    config: &Value,
+    report: &Value,
+) -> io::Result<Option<Value>> {
+    let had_settings = previous.is_some();
+    let mut saved = previous.unwrap_or_else(|| json!({}));
+    merge_tuning_apply(&mut saved, config, report);
+    let has_settings = saved.as_object().is_some_and(|m| !m.is_empty());
+    // A successful reset can remove the final setting. Commit {} so a later
+    // startup cannot replay the old lock, and keep the in-memory cache empty.
+    if has_settings || had_settings {
+        save_tuning_last(path, &saved)?;
+    }
+    Ok(has_settings.then_some(saved))
 }
 
 fn merge_tuning_apply(dst: &mut Value, config: &Value, report: &Value) {
@@ -672,7 +691,7 @@ impl SharedState {
     fn new(prefs: UiPrefs) -> Self {
         tuning::ensure_runtime_dir();
         let fan_initial = fan::status();
-        let (tuning_last, tuning_restore_error) = match load_tuning_last() {
+        let (tuning_last, tuning_restore_error) = match load_tuning_last(&tuning_last_path()) {
             Ok(value) => (value, None),
             Err(err) => (None, Some(format!("Could not load saved tuning: {err}"))),
         };
@@ -1203,6 +1222,11 @@ impl Daemon {
     }
 
     fn handle_worker_event(&self, service: Service, kind: &str, data: &Value) {
+        // The shared helper also emits an initial fan report when started for
+        // lighting or turbo. Only the worker owning the session knows its targets.
+        if service == Service::Fan && self.local_fan_tx.lock().unwrap().is_some() {
+            return;
+        }
         let mut st = self.state.lock().unwrap();
         match service {
             Service::Lighting => {
@@ -1281,6 +1305,10 @@ impl Daemon {
                 } else {
                     st.fan_state["stage"] = json!("idle");
                     st.fan_state["active"] = Value::Null;
+                    st.fan_state["active_channels"] = json!({});
+                    let pending = fan::privileged_recovery_pending() || fan::local_recovery_pending();
+                    st.fan_state["restoring"] = json!(pending);
+                    st.fan_state["restore_failed"] = json!(pending);
                     st.fan_state["note"] = json!(data["detail"].as_str().unwrap_or("Fan session ended"));
                 }
                 let fs_val = st.fan_state.clone();
@@ -1418,33 +1446,24 @@ impl Daemon {
                 }
             }
             if persist {
-                let mut saved = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .tuning_last
-                    .clone()
-                    .unwrap_or_else(|| json!({}));
-                merge_tuning_apply(&mut saved, config, &val);
-                if saved.as_object().is_some_and(|m| !m.is_empty()) {
-                    match save_tuning_last(&saved) {
-                        Ok(()) => {
-                            let mut st = self.state.lock().unwrap();
-                            st.tuning_last = Some(saved);
-                            if val["failed"].as_u64() == Some(0) {
-                                st.tuning_restore_error = None;
-                            }
+                let previous = self.state.lock().unwrap().tuning_last.clone();
+                match persist_tuning_apply(&tuning_last_path(), previous, config, &val) {
+                    Ok(saved) => {
+                        let mut st = self.state.lock().unwrap();
+                        if (saved.is_some() || st.tuning_last.is_some()) && val["failed"] == 0 {
+                            st.tuning_restore_error = None;
                         }
-                        Err(err) => {
-                            let failed = val["failed"].as_u64().unwrap_or(0);
-                            val["failed"] = json!(failed + 1);
-                            if let Some(items) = val["results"].as_array_mut() {
-                                items.push(json!({
-                                    "target": "tuning/save",
-                                    "ok": false,
-                                    "error": format!("Could not save tuning: {err}")
-                                }));
-                            }
+                        st.tuning_last = saved;
+                    }
+                    Err(err) => {
+                        let failed = val["failed"].as_u64().unwrap_or(0);
+                        val["failed"] = json!(failed + 1);
+                        if let Some(items) = val["results"].as_array_mut() {
+                            items.push(json!({
+                                "target": "tuning/save",
+                                "ok": false,
+                                "error": format!("Could not save tuning: {err}")
+                            }));
                         }
                     }
                 }
@@ -2169,10 +2188,13 @@ fn main() -> ExitCode {
                             .max_by(|a, b| a.total_cmp(b))
                     });
                 let gpu = snap_t["nvidia_runtime"].as_str().unwrap_or("unknown");
-                let fan_mode = st.fan_state["active"]
-                    .as_object()
-                    .and_then(|a| a.get("kind").and_then(Value::as_str))
-                    .unwrap_or("auto");
+                let fan_mode = if st.fan_state["restore_failed"] == true {
+                    if zh { "恢复失败" } else { "restore failed" }
+                } else if st.fan_state["restoring"] == true {
+                    if zh { "恢复中" } else { "restoring" }
+                } else {
+                    st.fan_state["active"]["kind"].as_str().unwrap_or("auto")
+                };
                 let status_line = match (zh, cpu_t) {
                     (true, Some(c)) => format!("CPU {:.0}°C · dGPU {} · 风扇 {}", c, gpu, fan_mode),
                     (false, Some(c)) => format!("CPU {:.0}°C · dGPU {} · Fan {}", c, gpu, fan_mode),
@@ -2437,6 +2459,41 @@ mod tests {
         assert!(dst["gpu"].get("lockGpuClocks").is_none());
         assert_eq!(dst["cpu"]["policies"][0]["governor"], "performance");
         assert!(dst["cpu"]["policies"][0].get("maxFreqKhz").is_none());
+    }
+
+    #[test]
+    fn clearing_the_last_clock_lock_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("revo-tuning-reset-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("tuning-last.json");
+        for (lock, reset, target) in [
+            ("lockGpuClocks", "resetGpuClocks", "gpu/reset-gpu-clocks"),
+            ("lockMemoryClocks", "resetMemoryClocks", "gpu/reset-memory-clocks"),
+        ] {
+            let original = json!({"gpu": {"index": 0, (lock): {"min": 800, "max": 1500}}});
+            save_tuning_last(&path, &original).unwrap();
+            let config = json!({"gpu": {"index": 0, (reset): true}});
+            let apply = |ok| {
+                let report = json!({"results": [{"target": target, "ok": ok}]});
+                persist_tuning_apply(&path, load_tuning_last(&path).unwrap(), &config, &report).unwrap()
+            };
+            assert_eq!(apply(false), Some(original.clone()));
+            assert_eq!(load_tuning_last(&path).unwrap(), Some(original));
+            let updated = apply(true);
+            assert_eq!(load_tuning_last(&path).unwrap(), None);
+            assert_eq!(updated, None);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_saved_cpu_policy_list_is_rejected_before_merge() {
+        let dir = std::env::temp_dir().join(format!("revo-tuning-invalid-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("tuning-last.json");
+        fs::write(&path, r#"{"cpu":{"policies":"bad"}}"#).unwrap();
+        assert!(load_tuning_last(&path).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -186,6 +186,8 @@ public:
             {"Reset 0", "归零"},
             {"Reading...", "读取中..."},
             {"Applying...", "应用中..."},
+            {"Restoring...", "恢复中..."},
+            {"Restore failed", "恢复失败"},
             {"Unread", "未读取"},
             {"Mixed", "分核心"},
             {"Set All", "应用全部"},

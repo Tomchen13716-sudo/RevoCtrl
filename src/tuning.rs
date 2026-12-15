@@ -1517,32 +1517,29 @@ fn spawn_power_governor(index: &str) -> Result<(), String> {
     Err("Power governor did not become ready".into())
 }
 
-fn apply_nvidia_call(index: &str, label: &str, arguments: &[&str], report: &mut Report) -> bool {
+fn nvidia_setting(index: &str, arguments: &[&str]) -> Result<String, String> {
     let mut full = vec!["-i", index];
     full.extend_from_slice(arguments);
-    match nvidia(&full) {
-        Ok(output) => {
-            let lowered = output.to_lowercase();
-            if ["not supported", "not permitted", "insufficient permissions", "invalid ", "unable to "]
-                .iter()
-                .any(|needle| lowered.contains(needle))
-            {
-                let hint = if lowered.contains("power management limit is not supported") {
-                    "Laptop GPU power limit is firmware-managed; use GPU clock lock (-lgc) instead"
-                } else {
-                    output.trim()
-                };
-                report.record(label, Err(hint.to_owned()));
-                false
-            } else {
-                report.record(label, Ok(output));
-                true
-            }
-        }
-        Err(error) => {
-            report.record(label, Err(error));
-            false
-        }
+    let output = nvidia(&full)?;
+    let lowered = output.to_lowercase();
+    if ["not supported", "not permitted", "insufficient permissions", "invalid ", "unable to "]
+        .iter().any(|needle| lowered.contains(needle))
+    {
+        return Err(output.trim().to_owned());
+    }
+    Ok(output)
+}
+
+fn reset_clock_target(
+    path: &Path,
+    reset: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    // The software governor needs the previous window if the driver refuses.
+    let output = reset()?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(output),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(output),
+        Err(error) => Err(format!("Could not clear {}: {error}", path.display())),
     }
 }
 
@@ -1711,34 +1708,31 @@ fn apply_gpu(request: &GpuRequest, report: &mut Report) {
     };
 
     if let Some(enabled) = request.persistence {
-        apply_nvidia_call(&index_str, "gpu/persistence", &["-pm", if enabled { "1" } else { "0" }], report);
+        report.record("gpu/persistence", nvidia_setting(&index_str, &["-pm", if enabled { "1" } else { "0" }]));
     }
 
     let mut touched_clocks = false;
     let mut touched_mem = false;
     if request.reset_gpu_clocks == Some(true) && request.lock_gpu_clocks.is_none() {
-        let _ = fs::remove_file(gpu_clock_target_path());
-        if apply_nvidia_call(&index_str, "gpu/reset-gpu-clocks", &["-rgc"], report) {
-            touched_clocks = true;
-        }
+        let result = reset_clock_target(&gpu_clock_target_path(), || nvidia_setting(&index_str, &["-rgc"]));
+        touched_clocks = result.is_ok();
+        report.record("gpu/reset-gpu-clocks", result);
     }
     if request.reset_memory_clocks == Some(true) && request.lock_memory_clocks.is_none() {
-        let _ = fs::remove_file(gpu_mem_clock_target_path());
-        if apply_nvidia_call(&index_str, "gpu/reset-memory-clocks", &["-rmc"], report) {
-            touched_mem = true;
-        }
+        let result = reset_clock_target(&gpu_mem_clock_target_path(), || nvidia_setting(&index_str, &["-rmc"]));
+        touched_mem = result.is_ok();
+        report.record("gpu/reset-memory-clocks", result);
     }
     let mut apply_lock = |label: &str, flag: &str, pair: ClockPair, target_path: PathBuf| -> bool {
         let norm = pair.normalized();
         let window = format!("{},{}", norm.min, norm.max);
-        if apply_nvidia_call(&index_str, label, &[flag, &window], report) {
-            if let Err(err) = write_runtime_file(&target_path, &window) {
-                report.record(label, Err(err));
-                return false;
-            }
-            return true;
-        }
-        false
+        let result = nvidia_setting(&index_str, &[flag, &window]).and_then(|output| {
+            write_runtime_file(&target_path, &window)?;
+            Ok(output)
+        });
+        let applied = result.is_ok();
+        report.record(label, result);
+        applied
     };
     if let Some(pair) = request.lock_gpu_clocks {
         touched_clocks |= apply_lock("gpu/lock-gpu-clocks", "-lgc", pair, gpu_clock_target_path());
@@ -2377,6 +2371,24 @@ mod tests {
             next_clock_cap(GPU_CLOCK_FLOOR_MHZ, 210, 200.0, 1.0, 175.0, 3090, None),
             Some((GPU_CLOCK_FLOOR_MHZ, GPU_CLOCK_FLOOR_MHZ))
         );
+    }
+
+    #[test]
+    fn clock_reset_only_forgets_the_target_after_the_driver_accepts_it() {
+        use super::{fs, reset_clock_target};
+        let dir = std::env::temp_dir().join(format!("revo-clock-reset-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for name in ["gpu-clock.target", "gpu-mem-clock.target"] {
+            let path = dir.join(name);
+            fs::write(&path, "1200,1600").unwrap();
+            assert!(reset_clock_target(&path, || Err("rejected".into())).is_err());
+            assert_eq!(read_clock_target(&path), Some(ClockPair { min: 1200, max: 1600 }));
+            reset_clock_target(&path, || Ok("reset".into())).unwrap();
+            assert!(!path.exists());
+            reset_clock_target(&path, || Ok("reset".into())).unwrap();
+        }
+        assert!(reset_clock_target(&dir, || Ok("reset".into())).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

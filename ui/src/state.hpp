@@ -214,11 +214,27 @@ struct AppState {
         return fan_manual_duty;
     }
 
+    const char* fan_restore_status() const {
+        if (fan["restore_failed"].as_bool()) return "Restore failed";
+        if (fan["restoring"].as_bool()) return "Restoring...";
+        return nullptr;
+    }
+
+    std::optional<double> fan_curve_temp() const {
+        if (fan_source != "gpu") return cpu_temp();
+        if (fan_channel.rfind("tuxedo/", 0) != 0) return gpu_hwmon_temp();
+        const auto& active = selected_active_fan();
+        if (active["source"].as_str() == "gpu" && active["temp_c"].is_num())
+            return active["temp_c"].as_num();
+        return fan["gpu_temp"].opt_num();
+    }
+
     void sync_selected_fan(bool load_curve = false) {
         const auto& active = selected_active_fan();
         fan_mode = active["kind"].as_str("auto");
         if (fan_mode == "manual") {
-            fan_manual_duty = std::clamp(live_fan_duty(), min_fan_duty, 100);
+            int target = static_cast<int>(active["duty"].as_int(live_fan_duty()));
+            fan_manual_duty = std::clamp(target, min_fan_duty, 100);
         } else if (load_curve && fan_mode == "curve") {
             fan_source = active["source"].as_str("cpu");
             fan_points.clear();

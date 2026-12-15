@@ -190,7 +190,8 @@ A ~490px macOS-inspired single-column quick panel ideal for everyday switching: 
 
 - Three modes: **Auto (BIOS)**, **Custom Curve**, and **Manual Duty**.
 - Independent **CPU Fan** and **GPU Fan** curve editing with selectable **Temp Source** (`CPU` or `GPU`), interactive draggable control points, live temperature crosshair, and one-click presets (**Quiet**, **Balanced**, **Performance**).
-- Uses an unprivileged `/dev/tuxedo_io` fast-path when udev permissions allow, and automatically restores BIOS fan control (`Auto`) on daemon exit or crash.
+- When udev permissions allow, RevoCtrl uses `/dev/tuxedo_io` directly. TUXEDO switches both fans into custom control together. When you first select Manual or Curve, the other fan starts on the **Balanced** curve for its own temperature source. You can then adjust it independently. GPU curves use the discrete GPU temperature reported by the EC. If a required sensor disappears or a write fails, RevoCtrl tries to return both fans to firmware control.
+- **Auto (BIOS)** applies to both fans. While the UI shows *Restoring...*, the handoff is still pending. The daemon attempts to restore control on normal exit. After a crash, recovery runs when the next fan session opens and reads the saved recovery record.
 - Expand **EC Calibration (Advanced)** for advanced EC register inspection/configuration (requires root-owned `/etc/revo-ctrl/fan-ec`).
 
 ### 6. External Liquid Cooler (Bluetooth LE)
@@ -243,11 +244,11 @@ Four built-in monitoring tabs:
 
 ## Detailed Usage Guide & Safety Precautions
 
-> **Important**: **Every tuning change requires clicking "Apply" to take effect** (for example, clicking **Apply** in the Pending Diff Bar for CPU/GPU/SMU changes, or **Apply PBO** for PBO/CO changes). Moving sliders or editing values only updates the draft state and will not write to hardware until you click **Apply**.
+> **Important** CPU, GPU, SMU and PBO drafts take effect when you click **Apply** or **Apply PBO**. Built-in fan mode, manual duty and active fan curve edits apply automatically.
 
 ### Recommended Daily Workflow
 1. **Launch & Navigate**: Open **RevoCtrl** from your app menu/dock or run `revo-ctrl`. Press **`Ctrl+M`** to switch views and **`F5`** to refresh live hardware telemetry.
-2. **Always Click "Apply" to Confirm Changes**: Tuning changes (CPU, GPU, SMU, PBO) are staged as drafts first so startup never silently overwrites your system state. After every adjustment, review your changes in the **Pending Diff Bar** and click **Apply** (or **Apply PBO**) to make them take effect—or click **Discard** to revert.
+2. **Check saved tuning settings.** The daemon tries to restore settings from `tuning-last.json` at startup. Reopening the window only refreshes tuning status. Review new edits in the **Pending Diff Bar** and click **Apply** or **Discard**.
 3. **Save Everyday Profiles**: Create practical presets (for example: *Quiet / Office*, *Balanced*, *Gaming / External Cooler*) so you can switch cleanly without re-tuning sliders.
 4. **Close to Tray**: Closing the window exits `revo-ctrl-ui` while `revo-ctrl-daemon` continues running your fan curves, cooler curves, battery turbo policy, and system tray icon.
 

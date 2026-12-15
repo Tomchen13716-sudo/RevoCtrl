@@ -419,7 +419,7 @@ void FullView::build() {
             Json cfg = Json::object();
             if (p.co_loaded && !p.per_core_co.empty()) {
                 Json arr = Json::array();
-                for (int v : p.per_core_co) arr.mut_arr().push_back(Json(static_cast<int64_t>(v)));
+                for (int v : p.per_core_co) arr.mut_arr().emplace_back(static_cast<int64_t>(v));
                 cfg["per_core_co"] = std::move(arr);
             } else if (p.co_loaded) {
                 cfg["all_co"] = p.all_co;
@@ -692,7 +692,7 @@ void FullView::build() {
                 if (clamped == state_->fan_points[idx].c) return;
                 state_->fan_points[idx].c = clamped;
                 fan_curve_->set_data(state_->fan_points,
-                                     (state_->fan_source == "gpu") ? state_->gpu_hwmon_temp() : state_->cpu_temp(),
+                                     state_->fan_curve_temp(),
                                      false);
                 if (state_->fan_mode == "curve" && act_.fan_curve) {
                     std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
@@ -712,7 +712,7 @@ void FullView::build() {
                 if (v == state_->fan_points[idx].duty) return;
                 state_->fan_points[idx].duty = v;
                 fan_curve_->set_data(state_->fan_points,
-                                     (state_->fan_source == "gpu") ? state_->gpu_hwmon_temp() : state_->cpu_temp(),
+                                     state_->fan_curve_temp(),
                                      false);
                 if (state_->fan_mode == "curve" && act_.fan_curve) {
                     std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
@@ -726,7 +726,7 @@ void FullView::build() {
             b->set_on_click([this, tpl]() {
                 state_->fan_points = tpl;
                 fan_curve_->set_data(state_->fan_points,
-                                     (state_->fan_source == "gpu") ? state_->gpu_hwmon_temp() : state_->cpu_temp(),
+                                     state_->fan_curve_temp(),
                                      false);
                 if (state_->fan_mode == "curve" && act_.fan_curve) {
                     std::string ch = state_->fan_channel.empty() ? "tuxedo/fan1" : state_->fan_channel;
@@ -1670,10 +1670,10 @@ void FullView::refresh() {
     lbl_gpu_sub_->set_text(buf);
     sw_gpu_poll_->set_active(state_->prefs["gpu_poll"].as_bool(), false);
 
-    const auto& fan_act = state_->fan["active"];
+    const auto& fan_act = state_->selected_active_fan();
     std::string fan_k = fan_act.is_obj() ? fan_act["kind"].as_str("auto") : "auto";
-    int fan_d = fan_act.is_obj() ? static_cast<int>(fan_act["duty"].as_int(50))
-        : (!state_->fan["channels"].as_arr().empty() ? static_cast<int>(state_->fan["channels"].as_arr()[0]["duty"].as_int(50)) : 50);
+    if (auto* status = state_->fan_restore_status()) fan_k = i18n_->t(status);
+    int fan_d = static_cast<int>(fan_act["duty"].as_int(state_->live_fan_duty()));
     std::snprintf(buf, sizeof(buf), "%d%%", fan_d);
     ring_fan_->set_value(fan_d / 100.0, buf, "#32D4FF");
     bool cooler_ok = state_->cooler["connected"].as_bool();
@@ -2124,7 +2124,9 @@ void FullView::refresh() {
     seg_fan_src_->set_active(state_->fan_source, false);
     std::string active_kind = state_->selected_active_fan()["kind"].as_str("auto");
     int live_duty = state_->live_fan_duty();
-    if (fmode != active_kind && state_->fan["available"].as_bool()) {
+    if (auto* status = state_->fan_restore_status()) {
+        pill_fan_->set_pill(i18n_->t(status), state_->fan["restore_failed"].as_bool() ? PillKind::Danger : PillKind::Warn);
+    } else if (fmode != active_kind && state_->fan["available"].as_bool()) {
         std::snprintf(buf, sizeof(buf), "%s · %s", fmode.c_str(), i18n_->t("Applying..."));
         pill_fan_->set_pill(buf, PillKind::Warn);
     } else {
@@ -2149,7 +2151,7 @@ void FullView::refresh() {
         seg_fan_chan_->set_active(state_->fan_channel, false);
     }
 
-    auto fan_live_t = (state_->fan_source == "gpu") ? state_->gpu_hwmon_temp() : state_->cpu_temp();
+    auto fan_live_t = state_->fan_curve_temp();
     fan_curve_->set_data(state_->fan_points, fan_live_t, false);
     int fsel = fan_curve_->selected();
     if (fsel >= 0 && fsel < static_cast<int>(state_->fan_points.size())) {

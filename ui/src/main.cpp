@@ -75,6 +75,7 @@ struct AppContext {
     // Monotonic ms of the last user-driven fan/system/cooler/lighting change so
     // concurrent ticks do not snap controls back before the async RPC finishes.
     int64_t fan_user_ts_ms = 0;
+    std::string fan_user_channel;
     int64_t system_user_ts_ms = 0;
     int64_t cooler_user_ts_ms = 0;
     int64_t lighting_user_ts_ms = 0;
@@ -415,7 +416,7 @@ static void ingest_telemetry(AppContext* ctx, const Json& tele, const Json& gpu_
     }
 }
 
-static void sync_fan_cooler_lighting_from_state(AppContext* ctx) {
+static void sync_fan_cooler_lighting_from_state(AppContext* ctx, bool load_curve = false) {
     auto& st = ctx->state;
     const auto& chs = st.fan["channels"].as_arr();
     if (st.fan_channel.empty() && !chs.empty()) {
@@ -426,8 +427,9 @@ static void sync_fan_cooler_lighting_from_state(AppContext* ctx) {
     // showing the user's choice instead of bouncing back; everything else syncs.
     const int64_t fan_now_ms = monotonic_ms();
     const bool fan_user_recent =
-        ctx->fan_user_ts_ms > 0 && (fan_now_ms - ctx->fan_user_ts_ms) < 15000;
-    if (!fan_user_recent) st.sync_selected_fan();
+        ctx->fan_user_ts_ms > 0 && (fan_now_ms - ctx->fan_user_ts_ms) < 15000 &&
+        (ctx->fan_user_channel.empty() || ctx->fan_user_channel == st.fan_channel);
+    if (!fan_user_recent) st.sync_selected_fan(load_curve);
 
     if (st.cooler["connected"].as_bool()) {
         std::string pm = st.cooler["pump"].as_str();
@@ -576,7 +578,7 @@ static void ingest_snapshot(AppContext* ctx, const Json& snap) {
 
     ctx->state.sync_tuning_from_live(true);
     sync_pbo_from_state(ctx);
-    sync_fan_cooler_lighting_from_state(ctx);
+    sync_fan_cooler_lighting_from_state(ctx, true);
     ingest_telemetry(ctx, snap["telemetry"], Json());
 
     apply_theme_and_lang_from_prefs(ctx, true);
@@ -690,11 +692,16 @@ static void cancel_fan_debounce(AppContext* ctx) {
 }
 
 static void on_fan_cmd_reply(AppContext* ctx, bool ok, const Json&, const std::string& err) {
-    if (!ctx->closing && !ok) show_toast(ctx, format_apply_failed(err), true);
+    if (ctx->closing || ok) return;
+    ctx->fan_user_ts_ms = 0;
+    ctx->state.sync_selected_fan(true);
+    show_toast(ctx, format_apply_failed(err), true);
+    refresh_active_view(ctx);
 }
 
 static void send_debounced_fan(AppContext* ctx, Json req, int delay_ms) {
     ctx->fan_user_ts_ms = monotonic_ms();
+    ctx->fan_user_channel = req["channel"].as_str();
     const auto key = "fan_ctrl/" + req["channel"].as_str();
     auto& timer = ctx->debounce_timers[key];
     if (timer && ctx->backend) ctx->backend->cancel_timer(timer);
@@ -1030,11 +1037,11 @@ static void setup_actions(AppContext* ctx) {
         Json cfg = ctx->state.build_tuning_config(false);
         Json fan_pts = Json::array();
         for (const auto& pt : ctx->state.fan_points) {
-            fan_pts.mut_arr().push_back(Json(JsonObject{{"c", pt.c}, {"duty", pt.duty}}));
+            fan_pts.mut_arr().emplace_back(JsonObject{{"c", pt.c}, {"duty", pt.duty}});
         }
         Json cl_pts = Json::array();
         for (const auto& pt : ctx->state.cooler_points) {
-            cl_pts.mut_arr().push_back(Json(JsonObject{{"c", pt.c}, {"duty", pt.duty}}));
+            cl_pts.mut_arr().emplace_back(JsonObject{{"c", pt.c}, {"duty", pt.duty}});
         }
         Json extra = Json(JsonObject{
             {"profile", ctx->state.system["power"]["active"].as_str("balanced")},
@@ -1088,6 +1095,7 @@ static void setup_actions(AppContext* ctx) {
     a.fan_auto = [ctx]() {
         cancel_fan_debounce(ctx);
         ctx->fan_user_ts_ms = monotonic_ms();
+        ctx->fan_user_channel.clear();
         ctx->ipc.call("fan_cmd", Json(JsonObject{
             {"request", Json(JsonObject{{"action", "fan_restore"}})}
         }), [ctx](bool ok, const Json& res, const std::string& err) {
@@ -1106,7 +1114,7 @@ static void setup_actions(AppContext* ctx) {
     a.fan_curve = [ctx](const std::string& channel, const std::string& source, const std::vector<CurvePt>& pts, bool immediate) {
         Json jpts = Json::array();
         for (const auto& pt : pts) {
-            jpts.mut_arr().push_back(Json(JsonObject{{"c", pt.c}, {"duty", pt.duty}}));
+            jpts.mut_arr().emplace_back(JsonObject{{"c", pt.c}, {"duty", pt.duty}});
         }
         send_debounced_fan(ctx, Json(JsonObject{
             {"action", "fan_curve"},
@@ -1142,7 +1150,7 @@ static void setup_actions(AppContext* ctx) {
             req["duty"] = std::clamp(duty, 0, 100);
         } else {
             Json jpts = Json::array();
-            for (const auto& pt : pts) jpts.mut_arr().push_back(Json(JsonObject{{"c", pt.c}, {"duty", pt.duty}}));
+            for (const auto& pt : pts) jpts.mut_arr().emplace_back(JsonObject{{"c", pt.c}, {"duty", pt.duty}});
             req["points"] = std::move(jpts);
         }
         ctx->ipc.call("fan_cmd", Json(JsonObject{{"request", std::move(req)}}),
@@ -1227,7 +1235,7 @@ static void setup_actions(AppContext* ctx) {
         ctx->state.cooler["curve"]["enabled"] = enabled;
         ctx->state.cooler["curve"]["source"] = source;
         Json jpts = Json::array();
-        for (const auto& pt : pts) jpts.mut_arr().push_back(Json(JsonObject{{"c", pt.c}, {"duty", pt.duty}}));
+        for (const auto& pt : pts) jpts.mut_arr().emplace_back(JsonObject{{"c", pt.c}, {"duty", pt.duty}});
         send_debounced_cooler(ctx, "cooler_curve", Json(JsonObject{
             {"action", "fan_curve"},
             {"enabled", enabled},
@@ -1492,7 +1500,11 @@ static bool build_window(AppContext* ctx) {
             refresh_active_view(ctx);
         } else if (ev == "fan") {
             ctx->state.fan = data;
-            sync_fan_cooler_lighting_from_state(ctx);
+            if (data["error"].is_str() || data["restore_failed"].as_bool()) {
+                ctx->fan_user_ts_ms = 0;
+                show_toast(ctx, format_apply_failed(data["error"].as_str(data["note"].as_str())), true);
+            }
+            sync_fan_cooler_lighting_from_state(ctx, true);
             refresh_active_view(ctx);
         } else if (ev == "cooler") {
             const int64_t now_ms = monotonic_ms();
