@@ -1,6 +1,6 @@
 # RevoCtrl
 
-[English](README.md) | **简体中文** | [繁體中文](README.zh-TW.md)
+[English](README.md) | **简体中文** | [繁體中文](README.zh-TW.md) | [故障发现与修复日志](docs/fan-fixes-2026-12-14.md)
 
 一款面向 Linux 笔记本的轻量级原生性能、散热、RGB 灯效与硬件监控控制面板，采用 **Rust + C++20（Wayland/X11 + Cairo）** 双进程架构打造。
 
