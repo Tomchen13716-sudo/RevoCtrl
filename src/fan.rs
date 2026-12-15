@@ -44,11 +44,9 @@ const TICK: Duration = Duration::from_millis(1_000);
 /// missed the deadline still fires on the next one, keeping the worst-case
 /// physical interval at `KEEPALIVE + TICK` = 1.5s.
 const KEEPALIVE: Duration = Duration::from_millis(500);
-/// Grace period before calling `W_UW_FANAUTO` after leaving Manual/Curve on `tuxedo_io`.
-/// `W_UW_FANAUTO` clears the driver's `fans_initialized` flag, forcing the next takeover
-/// to rewrite all 96 EC table bytes (~12.6s over WMI).
-/// shortcut: after 5s in Auto BIOS takes full control and a later takeover still pays the driver init cost; upgrade only if tuxedo_io stops invalidating its table on W_UW_FANAUTO.
-const TUXEDO_AUTO_GRACE: Duration = Duration::from_secs(5);
+/// Coalesce a rapid reversal before W_UW_FANAUTO invalidates the 96-byte
+/// driver table. Count sensor I/O against this budget, not on top of it.
+const TUXEDO_AUTO_GRACE: Duration = Duration::from_millis(250);
 const AUTO_GRACE_MAX_TEMP_C: f64 = 75.0;
 const AUTO_GRACE_MIN_DUTY: u8 = 60;
 const STEP: i32 = 8;
@@ -676,7 +674,7 @@ impl Session {
         let temps = chip_temps(&self.root);
         let gpu = match &self.uw {
             None => gpu_temp(&temps),
-            Some(fans) if refresh_tuxedo || self.active.is_empty() => fans.gpu_temperature(),
+            Some(fans) if refresh_tuxedo || (self.active.is_empty() && self.pending_tuxedo_auto.is_none()) => fans.gpu_temperature(),
             Some(_) => self.active.iter().find(|a| a.source == Source::Gpu).and_then(|a| a.temp_c),
         };
         let active_channels: serde_json::Map<String, Value> = self.active.iter().map(|active| {
@@ -843,6 +841,7 @@ impl Session {
     }
 
     fn restore_user_auto(&mut self) -> bool {
+        let deadline = Instant::now() + TUXEDO_AUTO_GRACE;
         self.tuxedo_needs_auto |= self.uw.is_some();
         let ids: Vec<String> = self.handles.keys().cloned().collect();
         for id in ids {
@@ -851,7 +850,7 @@ impl Session {
         let prev_duty = self.active.drain(..).map(|active| active.applied).min();
         self.ec_restore();
         if self.should_defer_tuxedo_auto(prev_duty) {
-            self.pending_tuxedo_auto = Some(Instant::now() + TUXEDO_AUTO_GRACE);
+            self.pending_tuxedo_auto = Some(deadline);
             return false;
         }
         self.pending_tuxedo_auto = None;
@@ -941,7 +940,10 @@ impl Session {
         let last_assert = previous.and_then(|index| {
             let active = &self.active[index];
             (self.effective_duty_matches(&target.id, active.applied, target.applied)
-                && active.last_assert.elapsed() < KEEPALIVE)
+                // Changing only the policy needs no synchronous WMI write.
+                // Keep the previous timestamp so the next tick still reasserts it.
+                && (active.last_assert.elapsed() < KEEPALIVE
+                    || (self.uw.is_some() && active.kind != target.kind)))
                 .then_some(active.last_assert)
         });
         target.last_assert = match last_assert {
@@ -1136,10 +1138,10 @@ impl Session {
     }
 
     pub fn tick(&mut self) -> Option<Value> {
-        self.tick_except(&[])
+        self.tick_except(|_| false)
     }
 
-    fn tick_except(&mut self, pending: &[Request]) -> Option<Value> {
+    fn tick_except(&mut self, mut superseded: impl FnMut(&str) -> bool) -> Option<Value> {
         if self.retry_restore {
             self.restore_all();
             return (!self.retry_restore).then(|| self.report_cached(Some("Recovered previous fan settings"), false));
@@ -1148,7 +1150,7 @@ impl Session {
 
         let mut report_changed = false;
         for (index, active) in self.active.clone().into_iter().enumerate() {
-            if pending.iter().any(|req| request_channel(req) == Some(&active.id)) {
+            if superseded(&active.id) {
                 continue;
             }
             let next = if active.kind == Kind::Curve {
@@ -1163,7 +1165,10 @@ impl Session {
             } else {
                 None
             };
-            if next.is_some() || active.last_assert.elapsed() >= KEEPALIVE {
+            // A sensor read may itself have blocked while a mode edit arrived.
+            if (next.is_some() || active.last_assert.elapsed() >= KEEPALIVE)
+                && !superseded(&active.id)
+            {
                 let duty = next.unwrap_or(active.applied);
                 if let Err(error) = self.apply(&active.id, duty) {
                     return Some(self.fail_safe(&error));
@@ -1230,24 +1235,7 @@ impl Session {
                 };
                 match requests.recv_timeout(wait) {
                     Ok(req) => pending.push(req),
-                    Err(RecvTimeoutError::Timeout) => {
-                        while let Ok(next) = requests.try_recv() {
-                            pending.push(next);
-                        }
-                        if !pending.is_empty() {
-                            continue;
-                        }
-                        if let Some(data) = self.flush_pending_tuxedo_auto() {
-                            reply(data)?;
-                        }
-                        if last_tick.elapsed() >= TICK {
-                            if let Some(data) = self.tick() {
-                                reply(data)?;
-                            }
-                            last_tick = Instant::now();
-                        }
-                        continue;
-                    }
+                    Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -1291,12 +1279,19 @@ impl Session {
                     reply(data)?;
                 }
             }
-            // Edits to one fan must not indefinitely postpone the other fan's
-            // sensor checks or keepalive. Give queued global restores priority.
-            let restoring = pending.iter().any(|r| is_mode_request(r) && request_channel(r).is_none());
-            if !restoring && last_tick.elapsed() >= TICK {
-                if let Some(data) = self.tick_except(&pending) {
-                    reply(data)?;
+            // Recheck between slow WMI operations. Skip stale writes only on
+            // the affected channel, unless the request restores the entire pair.
+            if last_tick.elapsed() >= TICK {
+                let update = self.tick_except(|id| {
+                    pending.extend(requests.try_iter());
+                    pending.iter().any(|req| {
+                        is_mode_request(req) && request_channel(req).is_none_or(|ch| ch == id)
+                    })
+                });
+                if let Some(data) = update {
+                    if !pending.iter().any(is_mode_request) || data.get("error").is_some() {
+                        reply(data)?;
+                    }
                 }
                 last_tick = Instant::now();
             }

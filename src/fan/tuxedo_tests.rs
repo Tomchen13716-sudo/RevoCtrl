@@ -204,3 +204,53 @@ fn adjusting_one_channel_keeps_the_other_curve_running() {
     assert!(updated.get());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn release_to_bios_has_a_short_reversal_window() {
+    let (mut session, driver, root) = setup("tuxedo-latency");
+    session.handle(manual(1, 70));
+    let start = Instant::now();
+    session.handle(Request::FanRestore);
+    let deadline = session.pending_tuxedo_auto.unwrap();
+    assert!(deadline.duration_since(start) <= Duration::from_millis(350));
+    session.pending_tuxedo_auto = Some(Instant::now());
+    assert_eq!(session.flush_pending_tuxedo_auto().unwrap()["restoring"], false);
+    assert_eq!(driver.0.lock().unwrap().restores, 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mode_only_change_skips_slow_write_but_preserves_keepalive() {
+    let (mut session, driver, root) = setup("tuxedo-policy");
+    session.handle(manual(1, 55));
+    session.active.last_mut().unwrap().last_assert = Instant::now() - KEEPALIVE;
+    driver.0.lock().unwrap().writes.clear();
+    let report = session.handle(Request::FanCurve {
+        channel: "tuxedo/fan1".into(),
+        points: vec![Point { c: 30, duty: 55 }, Point { c: 70, duty: 55 }],
+        source: Source::Cpu, enabled: true,
+    });
+    assert_eq!(report["active"]["kind"], "curve");
+    assert!(driver.0.lock().unwrap().writes.is_empty());
+    session.tick();
+    assert!(driver.0.lock().unwrap().writes.contains(&(1, 55)));
+    session.restore_all();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn request_during_sensor_read_skips_stale_write_only_on_that_channel() {
+    let (mut session, driver, root) = setup("tuxedo-priority");
+    session.handle(manual(1, 65));
+    for fan in &mut session.active { fan.last_assert = Instant::now() - KEEPALIVE; }
+    driver.0.lock().unwrap().writes.clear();
+    let mut reads = 0;
+    session.tick_except(|id| {
+        if id != "tuxedo/fan2" { return false; }
+        reads += 1;
+        reads > 1
+    });
+    assert_eq!(driver.0.lock().unwrap().writes, vec![(1, 65)]);
+    session.restore_all();
+    fs::remove_dir_all(root).unwrap();
+}

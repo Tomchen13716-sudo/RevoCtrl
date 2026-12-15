@@ -780,6 +780,9 @@ void CompactView::refresh() {
     std::snprintf(buf, sizeof(buf), "%s · %d%%", fmode.c_str(), fduty);
     if (auto* status = state_->fan_restore_status()) {
         pill_fan_->set_pill(i18n_->t(status), state_->fan["restore_failed"].as_bool() ? PillKind::Danger : PillKind::Warn);
+    } else if (state_->fan["available"].as_bool() &&
+               fmode != state_->selected_active_fan()["kind"].as_str("auto")) {
+        pill_fan_->set_pill(i18n_->t("Applying..."), PillKind::Warn);
     } else {
         pill_fan_->set_pill(buf, fmode == "auto" ? PillKind::Muted : PillKind::Good);
     }
