@@ -476,6 +476,9 @@ pub struct CpuRequest {
     pub amd_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic_epp: Option<String>,
+    /// Explicit global CPU boost selector (Intel no_turbo / cpufreq boost).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boost: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -709,7 +712,15 @@ fn apply_cpu(request: &CpuRequest, report: &mut Report) {
             }
         }
     }
-    if !global_boost_requests.is_empty() {
+    if let Some(boost) = request.boost {
+        report.record(
+            "cpu/boost",
+            crate::turbo::set_boost(Path::new(SYSFS), boost).map(|()| {
+                format!("CPU boost {}", if boost { "enabled" } else { "disabled" })
+            }).map_err(|error| error.to_string()),
+        );
+    }
+    if request.boost.is_none() && !global_boost_requests.is_empty() {
         let all_policies: Vec<String> = linux::entries(sys(CPU_FREQ_DIR))
             .into_iter()
             .filter(|path| path.is_dir())
@@ -1053,9 +1064,8 @@ fn parse_gpu_power_profile(output: &str, fields: &str) -> Option<GpuPowerProfile
     // accepted when the driver actually reports one (via enforced.* or limit);
     // otherwise try_gpu_power_profile continues with simpler column sets.
     let enforced_w = parse("enforced.power.limit").or(limit)?;
-    if !(min_w..=max_w + 0.5).contains(&enforced_w) {
-        return None;
-    }
+    // An undersized adapter can enforce far below `power.min_limit`; keep that
+    // value instead of falling through to a higher configured `power.limit`.
     let default_w = parse("power.default_limit").or(limit)?.clamp(min_w, max_w);
     Some(GpuPowerProfile {
         min_w,
@@ -1453,11 +1463,14 @@ pub fn run_power_governor(index: &str) -> Result<(), String> {
         return Ok(());
     }
     use std::io::Seek;
-    lock.set_len(0).and_then(|_| lock.rewind())
+    // Clear any stale PID before probing. Publishing the PID is the readiness
+    // signal, so it must only happen after the driver capability query succeeds.
+    lock.set_len(0).map_err(|error| format!("governor: {error}"))?;
+    let (_min_w, max_w) = gpu_power_limits(index)?;
+    let min_mem_mhz = gpu_min_mem_clock(index);
+    lock.rewind()
         .and_then(|_| writeln!(lock, "{}", std::process::id()))
         .map_err(|error| format!("governor: {error}"))?;
-    let (min_w, max_w) = gpu_power_limits(index)?;
-    let min_mem_mhz = gpu_min_mem_clock(index);
     let mut applied: Option<(u64, u64)> = None;
     let mut mem_clamped = false;
     let mut misses = 0u32;
@@ -1500,7 +1513,9 @@ pub fn run_power_governor(index: &str) -> Result<(), String> {
             continue;
         };
         misses = 0;
-        let target = target.clamp(min_w.max(1.0), max_w.max(min_w.max(1.0)));
+        // `min_w` is the minimum driver-settable power limit, not the minimum
+        // draw the clock governor can hold; never raise a low target to it.
+        let target = target.clamp(1.0, max_w.max(1.0));
         let clock_lock = gpu_clock_target();
         let mem_lock = gpu_mem_clock_target();
         let current = applied.map_or(sm_max, |(_, ceiling)| ceiling);
@@ -1581,7 +1596,7 @@ fn spawn_power_governor(index: &str) -> Result<(), String> {
             .map_err(|error| format!("governor: {error}"))?
     };
     let pid = child.id();
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait().map_err(|error| format!("governor: {error}"))? {
             return Err(format!("Power governor exited during startup ({status})"));
@@ -1594,6 +1609,11 @@ fn spawn_power_governor(index: &str) -> Result<(), String> {
                 text.trim().parse::<u32>().ok()
             }) == Some(pid)
         {
+            // The PID is written only after capability probing; re-check that
+            // the child did not immediately fail after publishing it.
+            if let Some(status) = child.try_wait().map_err(|error| format!("governor: {error}"))? {
+                return Err(format!("Power governor exited during startup ({status})"));
+            }
             return Ok(());
         }
         thread::sleep(Duration::from_millis(20));
@@ -2637,11 +2657,14 @@ mod tests {
     #[test]
     fn undersized_supply_blocks_increases_only_below_base_power() {
         use super::power_source_error;
+        // Enforced ceiling below the settable minimum (undersized adapter):
+        // must be kept, not rejected in favour of a higher configured limit.
         let mut profile = parse_gpu_power_profile(
-            "5, 175, 95, 40",
+            "60, 175, 95, 40",
             "power.min_limit,power.max_limit,power.default_limit,enforced.power.limit",
         )
         .unwrap();
+        assert_eq!(profile.enforced_w, 40.0);
         let error = power_source_error(175.0, &profile, Some(2)).unwrap();
         assert!(error.contains("undersized") && error.contains("40.0 W") && error.contains("175.0 W"));
         assert!(power_source_error(90.0, &profile, Some(1)).is_some());
@@ -2673,11 +2696,10 @@ mod tests {
             "power.min_limit,power.max_limit,power.default_limit,power.limit",
         )
         .is_none());
-        assert!(parse_gpu_power_profile(
+        assert_eq!(parse_gpu_power_profile(
             "5, 175, 95, 180",
             "power.min_limit,power.max_limit,power.default_limit,enforced.power.limit",
-        )
-        .is_none());
+        ).unwrap().enforced_w, 180.0);
         assert!(parse_gpu_power_profile("[N/A], [N/A]", "power.min_limit,power.max_limit").is_none());
     }
 

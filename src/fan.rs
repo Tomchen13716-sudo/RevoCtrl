@@ -1676,10 +1676,10 @@ pub fn ensure_daemon() -> Result<(), String> {
     }
     let pkexec = linux::find_bin("pkexec", &["/usr/bin", "/bin", "/usr/local/bin"], true)
         .ok_or_else(|| "pkexec not found; install 'pkexec' or 'policykit-1'".to_owned())?;
-    let prefix = linux::self_prefix()?;
+    let helper = linux::self_entry()?;
     let mut child = std::process::Command::new(pkexec)
         .args(["--disable-internal-agent"])
-        .args(&prefix)
+        .arg(&helper)
         .arg("--fan-daemon")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

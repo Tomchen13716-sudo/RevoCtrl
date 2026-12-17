@@ -97,6 +97,33 @@ pub fn self_prefix() -> Result<Vec<OsString>, String> {
     Ok(vec![current.into_os_string()])
 }
 
+/// Installed entry path for pkexec/polkit whitelists. Bundled builds run the
+/// real ELF through the loader, so return the root-owned wrapper beside `lib/`
+/// (its path and argv match the polkit rule); fall back to the real ELF.
+pub fn self_entry() -> Result<PathBuf, String> {
+    let current = env::current_exe().map_err(|error| format!("Cannot locate own executable: {error}"))?;
+    let name = current.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    if !name.starts_with("ld-linux") {
+        return Ok(current);
+    }
+    let bytes = fs::read("/proc/self/cmdline").map_err(|error| format!("Cannot read own command line: {error}"))?;
+    let tokens: Vec<&[u8]> = bytes.split(|&byte| byte == 0).collect();
+    if tokens.len() < 4 || tokens[1] != b"--library-path" || tokens[2].is_empty() || tokens[3].is_empty() {
+        return Err("Cannot resolve bundled program path from own command line".to_owned());
+    }
+    let real = PathBuf::from(OsString::from_vec(tokens[3].to_vec()));
+    if let (Some(root), Some(file_name)) = (current.parent().and_then(Path::parent), real.file_name()) {
+        let wrapper = root.join(file_name);
+        if wrapper.is_file() {
+            return Ok(wrapper);
+        }
+    }
+    if real.is_file() {
+        return Ok(real);
+    }
+    Err("Cannot resolve installed helper entry path".to_owned())
+}
+
 /// A `Command` that re-executes this program through its original entry path.
 pub fn self_command() -> Result<Command, String> {
     let prefix = self_prefix()?;

@@ -103,6 +103,22 @@ pub(super) fn merge_tuning_apply(dst: &mut Value, config: &Value, report: &Value
             *entry = json!({});
         }
         let cpu_dst = entry.as_object_mut().expect("object");
+        let global_boost_applied = applied("cpu/boost");
+        if global_boost_applied {
+            // The helper reports one `cpu/boost` target when per-policy boost
+            // nodes are absent; persist an explicit global flag so restore does
+            // not need to guess the topology again.
+            let boost = cpu_cfg.get("boost").and_then(Value::as_bool).or_else(|| {
+                let mut values = cpu_cfg.get("policies")?.as_array()?.iter()
+                    .filter_map(|policy| policy.get("boost").and_then(Value::as_bool));
+                let first = values.next()?;
+                values.all(|value| value == first).then_some(first)
+            });
+            if let Some(boost) = boost {
+                cpu_dst.insert("boost".into(), json!(boost));
+            }
+        }
+        let mut per_policy_boost_saved = false;
         if let Some(v) = cpu_cfg.get("amdStatus") {
             if applied("amd_pstate/status") {
                 cpu_dst.insert("amdStatus".into(), v.clone());
@@ -139,6 +155,9 @@ pub(super) fn merge_tuning_apply(dst: &mut Value, config: &Value, report: &Value
                 ] {
                     if let Some(val) = p.get(field) {
                         if applied(&format!("cpu/{id}/{node}")) {
+                            if field == "boost" {
+                                per_policy_boost_saved = true;
+                            }
                             merged.insert(field.into(), val.clone());
                         }
                     }
@@ -155,7 +174,16 @@ pub(super) fn merge_tuning_apply(dst: &mut Value, config: &Value, report: &Value
                 }
             }
         }
+        if per_policy_boost_saved && !global_boost_applied {
+            // Per-policy boost nodes now hold the truth; do not let an older
+            // saved global flag override them during startup restore.
+            cpu_dst.remove("boost");
+        }
+        if cpu_dst.get("policies").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+            cpu_dst.remove("policies");
+        }
         let cpu_empty = cpu_dst.get("amdStatus").is_none()
+            && cpu_dst.get("boost").is_none()
             && cpu_dst.get("dynamicEpp").is_none()
             && cpu_dst
                 .get("policies")
@@ -268,6 +296,29 @@ mod tests {
         let cfg = json!({"gpu":{"powerLimitW":60}});
         merge_tuning_apply(&mut saved, &cfg, &json!({"results":[{"target":"gpu/power-limit","ok":true}]}));
         assert_eq!(saved, json!({"gpu":{"index":0,"powerLimitW":60}}));
+    }
+
+    #[test]
+    fn confirmed_global_cpu_boost_is_persisted_for_restore() {
+        let mut saved = json!({});
+        let cfg = json!({"cpu":{"policies":[{"id":"policy0","boost":true}]}});
+        let report = json!({"results":[{"target":"cpu/boost","ok":true}]});
+        merge_tuning_apply(&mut saved, &cfg, &report);
+        assert_eq!(saved, json!({"cpu":{"boost":true}}));
+        let restored: tuning::Request = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.cpu.boost, Some(true));
+        assert!(restored.cpu.policies.is_empty());
+
+        // A failed global write must not create a saved setting.
+        let mut empty = json!({});
+        merge_tuning_apply(&mut empty, &cfg, &json!({"results":[{"target":"cpu/boost","ok":false}]}));
+        assert_eq!(empty, json!({}));
+
+        // A later successful per-policy write supersedes an older global flag.
+        let mut legacy = json!({"cpu":{"boost":false}});
+        let report = json!({"results":[{"target":"cpu/policy0/boost","ok":true}]});
+        merge_tuning_apply(&mut legacy, &cfg, &report);
+        assert_eq!(legacy, json!({"cpu":{"policies":[{"id":"policy0","boost":true}]}}));
     }
 
     #[test]
