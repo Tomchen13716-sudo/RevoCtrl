@@ -1039,7 +1039,7 @@ fn store_gpu_power_target(target: Option<f64>) -> Result<(), String> {
 struct GpuPowerProfile {
     min_w: f64,
     max_w: f64,
-    default_w: f64,
+    default_w: Option<f64>,
     enforced_w: f64,
 }
 
@@ -1063,10 +1063,12 @@ fn parse_gpu_power_profile(output: &str, fields: &str) -> Option<GpuPowerProfile
     // Never invent an enforced ceiling from a default. This probe is only
     // accepted when the driver actually reports one (via enforced.* or limit);
     // otherwise try_gpu_power_profile continues with simpler column sets.
-    let enforced_w = parse("enforced.power.limit").or(limit)?;
     // An undersized adapter can enforce far below `power.min_limit`; keep that
     // value instead of falling through to a higher configured `power.limit`.
-    let default_w = parse("power.default_limit").or(limit)?.clamp(min_w, max_w);
+    let enforced_w = parse("enforced.power.limit").or(limit)?;
+    // A configured limit cannot establish the firmware baseline for EC writes.
+    let default_w = parse("power.default_limit")
+        .map(|value| value.clamp(min_w, max_w));
     Some(GpuPowerProfile {
         min_w,
         max_w,
@@ -1078,11 +1080,10 @@ fn parse_gpu_power_profile(output: &str, fields: &str) -> Option<GpuPowerProfile
 fn try_gpu_power_profile(index: &str) -> Result<GpuPowerProfile, String> {
     // Newer drivers expose enforced/default power fields; older RTX 30 era
     // drivers only expose min/max/limit. Probe from richest to simplest.
-    const PROBES: [&str; 4] = [
+    const PROBES: [&str; 3] = [
         "power.min_limit,power.max_limit,power.default_limit,enforced.power.limit",
         "power.min_limit,power.max_limit,power.default_limit,power.limit",
         "power.min_limit,power.max_limit,power.limit",
-        "power.min_limit,power.max_limit",
     ];
     let mut last_error = String::from("nvidia-smi GPU power query failed");
     for fields in PROBES {
@@ -1246,6 +1247,11 @@ struct UniwillCapsState {
 }
 
 fn read_uniwill_caps(profile: &GpuPowerProfile) -> Result<Option<UniwillCapsState>, String> {
+    // EC headroom calculations depend on a real default limit. Keep the
+    // generic NVIDIA/governor path when the driver omits it.
+    let Some(default_w) = profile.default_w else {
+        return Ok(None);
+    };
     // Unknown boards keep the generic NVIDIA path (and software governor);
     // only a verified board may enter the fixed-register EC write path.
     if !is_verified_uniwill_board() {
@@ -1260,7 +1266,7 @@ fn read_uniwill_caps(profile: &GpuPowerProfile) -> Result<Option<UniwillCapsStat
     let dbct = acpi_call_int("\\_SB.INOU.ECRR 0x0745")?;
     let mxdb = acpi_call_int("\\_SB.INOU.ECRR 0x0746")?;
     let Some((max_ctgp_w, max_db_w)) =
-        resolve_uniwill_caps(gfid, ctva, dbct, mxdb, profile.default_w, profile.max_w)?
+        resolve_uniwill_caps(gfid, ctva, dbct, mxdb, default_w, profile.max_w)?
     else {
         return Ok(None);
     };
@@ -1299,6 +1305,9 @@ fn ensure_uniwill_ec_caps(caps: &UniwillCapsState) -> Result<(), String> {
 }
 
 fn try_unlock_uniwill_gpu_power(index: &str, target_w: f64, profile: &GpuPowerProfile) -> Result<Option<GpuPowerLimit>, String> {
+    let Some(default_w) = profile.default_w else {
+        return Ok(None);
+    };
     let Some(caps) = read_uniwill_caps(profile)? else {
         return Ok(None);
     };
@@ -1308,7 +1317,7 @@ fn try_unlock_uniwill_gpu_power(index: &str, target_w: f64, profile: &GpuPowerPr
 
     let plan = plan_uniwill_ctgp_db(
         target_w,
-        profile.default_w,
+        default_w,
         profile.enforced_w,
         caps.max_ctgp_w,
         caps.max_db_w,
@@ -1330,7 +1339,7 @@ fn try_unlock_uniwill_gpu_power(index: &str, target_w: f64, profile: &GpuPowerPr
             return boost::confirm(gpu, target_w, plan).map(Some);
         }
     } else {
-        if cur_dbac == 0 || cur_0743 != 0x02 || profile.enforced_w > profile.default_w + f64::from(caps.max_ctgp_w) + 0.5 {
+        if cur_dbac == 0 || cur_0743 != 0x02 || profile.enforced_w > default_w + f64::from(caps.max_ctgp_w) + 0.5 {
             acpi_call_raw("\\_SB.INOU.ECRW 0x0743 0x02")?;
             acpi_call_raw("\\_SB.INOU.ECRW 0x07D5 0x00")?;
             acpi_call_raw("\\_SB.INOU.PWDB 0x28")?;
@@ -1785,7 +1794,9 @@ mod power_change_tests {
 mod power_source;
 
 fn power_source_error(target: f64, profile: &GpuPowerProfile, source: Option<u32>) -> Option<String> {
-    if target <= profile.enforced_w + 0.5 || profile.enforced_w >= profile.default_w {
+    if target <= profile.enforced_w + 0.5
+        || profile.default_w.is_some_and(|default_w| profile.enforced_w >= default_w)
+    {
         return None;
     }
     let reason = match source {
@@ -2684,7 +2695,7 @@ mod tests {
             "power.min_limit,power.max_limit,power.default_limit,power.limit",
         )
         .unwrap();
-        assert_eq!((legacy.enforced_w, legacy.default_w), (80.0, 95.0));
+        assert_eq!((legacy.enforced_w, legacy.default_w), (80.0, Some(95.0)));
         let minimal = parse_gpu_power_profile(
             "5, 130, 80",
             "power.min_limit,power.max_limit,power.limit",
@@ -2704,6 +2715,39 @@ mod tests {
     }
 
     #[test]
+    fn legacy_configured_limit_cannot_supply_a_firmware_default() {
+        for (fields, output) in [
+            ("power.min_limit,power.max_limit,power.default_limit,power.limit", "60,175,[N/A],95"),
+            ("power.min_limit,power.max_limit,power.limit", "60,175,95"),
+        ] {
+            let profile = parse_gpu_power_profile(output, fields).unwrap();
+            assert_eq!(profile.default_w, None);
+            assert_eq!(profile.enforced_w, 95.0);
+            assert!(super::read_uniwill_caps(&profile).unwrap().is_none());
+            for source in [1, 2] {
+                assert!(super::power_source_error(175.0, &profile, Some(source)).is_some());
+                assert!(super::power_source_error(80.0, &profile, Some(source)).is_none());
+            }
+            assert!(super::power_source_error(175.0, &profile, Some(0)).is_none());
+        }
+    }
+
+    #[test]
+    fn missing_default_limit_keeps_enforced_limit_and_skips_ec_path() {
+        let profile = parse_gpu_power_profile(
+            "60, 175, [N/A], 40",
+            "power.min_limit,power.max_limit,power.default_limit,enforced.power.limit",
+        )
+        .unwrap();
+        assert_eq!(profile.enforced_w, 40.0);
+        assert_eq!(profile.default_w, None);
+        assert!(super::read_uniwill_caps(&profile).unwrap().is_none());
+        let error = super::power_source_error(150.0, &profile, Some(2)).unwrap();
+        assert!(error.contains("40.0 W") && error.contains("undersized"));
+        assert!(super::power_source_error(40.0, &profile, Some(2)).is_none());
+    }
+
+    #[test]
     fn gpu_power_profile_and_verify_flag_parse_cleanly() {
         let profile = parse_gpu_power_profile(
             "5.00, 175.00, 95.00, 130.00",
@@ -2712,7 +2756,7 @@ mod tests {
         .unwrap();
         assert_eq!(profile.min_w, 5.0);
         assert_eq!(profile.max_w, 175.0);
-        assert_eq!(profile.default_w, 95.0);
+        assert_eq!(profile.default_w, Some(95.0));
         assert_eq!(profile.enforced_w, 130.0);
         assert!(parse_gpu_power_profile("[N/A], [N/A]", "power.min_limit,power.max_limit").is_none());
 

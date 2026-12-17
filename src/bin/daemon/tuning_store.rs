@@ -174,6 +174,22 @@ pub(super) fn merge_tuning_apply(dst: &mut Value, config: &Value, report: &Value
                 }
             }
         }
+        if global_boost_applied {
+            // A confirmed global boost write covers every policy. Drop all
+            // superseded per-policy boost values so a later single-policy
+            // update cannot revive stale states for the other policies.
+            if let Some(pols) = cpu_dst.get_mut("policies").and_then(Value::as_array_mut) {
+                for p in pols.iter_mut() {
+                    if let Some(obj) = p.as_object_mut() {
+                        obj.remove("boost");
+                    }
+                }
+                pols.retain(|p| p.as_object().is_some_and(|obj| obj.len() > 1));
+            }
+            if cpu_dst.get("policies").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+                cpu_dst.remove("policies");
+            }
+        }
         if per_policy_boost_saved && !global_boost_applied {
             // Per-policy boost nodes now hold the truth; do not let an older
             // saved global flag override them during startup restore.
@@ -319,6 +335,31 @@ mod tests {
         let report = json!({"results":[{"target":"cpu/policy0/boost","ok":true}]});
         merge_tuning_apply(&mut legacy, &cfg, &report);
         assert_eq!(legacy, json!({"cpu":{"policies":[{"id":"policy0","boost":true}]}}));
+    }
+
+    #[test]
+    fn confirmed_global_boost_clears_stale_per_policy_boost() {
+        let mut saved = json!({"cpu":{"policies":[
+            {"id":"policy0","governor":"powersave","boost":true},
+            {"id":"policy1","boost":true}
+        ]}});
+        let report = json!({"results":[{"target":"cpu/boost","ok":true}]});
+        merge_tuning_apply(&mut saved, &json!({"cpu":{"boost":false}}), &report);
+        assert_eq!(
+            saved,
+            json!({"cpu":{"boost":false,"policies":[{"id":"policy0","governor":"powersave"}]}})
+        );
+
+        let report = json!({"results":[{"target":"cpu/policy0/boost","ok":true}]});
+        merge_tuning_apply(
+            &mut saved,
+            &json!({"cpu":{"policies":[{"id":"policy0","boost":true}]}}),
+            &report,
+        );
+        assert_eq!(
+            saved,
+            json!({"cpu":{"policies":[{"id":"policy0","governor":"powersave","boost":true}]}})
+        );
     }
 
     #[test]

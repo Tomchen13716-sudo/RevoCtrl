@@ -1340,8 +1340,13 @@ static void setup_actions(AppContext* ctx) {
         std::thread([ctx, pids = std::move(pids), nice_val, label, exe_dir = std::move(exe_dir)]() {
             std::string hw;
             if (!exe_dir.empty()) {
+                std::filesystem::path dir(exe_dir);
+                // Installed bundles put wrappers beside lib/, real ELFs in bin/.
+                // The wrapper path is what the polkit whitelist matches.
+                std::string wrapper = (dir.parent_path() / "revo-ctrl-hw").string();
                 std::string sibling = exe_dir + "/revo-ctrl-hw";
-                if (::access(sibling.c_str(), X_OK) == 0) hw = std::move(sibling);
+                if (::access(wrapper.c_str(), X_OK) == 0) hw = std::move(wrapper);
+                else if (::access(sibling.c_str(), X_OK) == 0) hw = std::move(sibling);
             }
             if (hw.empty() && ::access("/usr/local/libexec/revo-ctrl/revo-ctrl-hw", X_OK) == 0) {
                 hw = "/usr/local/libexec/revo-ctrl/revo-ctrl-hw";

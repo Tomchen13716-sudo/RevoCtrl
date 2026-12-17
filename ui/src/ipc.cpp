@@ -67,10 +67,17 @@ bool send_all_fd(int fd, const char* data, size_t len, int timeout_ms) {
 }
 
 void spawn_daemon_detached(const std::string& self_exe_dir) {
-    std::filesystem::path daemon = std::filesystem::path(self_exe_dir) / "revo-ctrl-daemon";
-    std::string bin = (!self_exe_dir.empty() && std::filesystem::exists(daemon))
-        ? daemon.string()
-        : std::string("revo-ctrl-daemon");
+    std::filesystem::path dir(self_exe_dir);
+    std::filesystem::path wrapper = dir.parent_path() / "revo-ctrl-daemon";
+    std::filesystem::path sibling = dir / "revo-ctrl-daemon";
+    std::string bin;
+    if (!self_exe_dir.empty() && ::access(wrapper.c_str(), X_OK) == 0) {
+        bin = wrapper.string();
+    } else if (!self_exe_dir.empty() && ::access(sibling.c_str(), X_OK) == 0) {
+        bin = sibling.string();
+    } else {
+        bin = "revo-ctrl-daemon";
+    }
 
     pid_t pid = ::fork();
     if (pid < 0) return;
