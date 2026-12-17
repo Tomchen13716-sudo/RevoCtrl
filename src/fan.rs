@@ -1540,10 +1540,6 @@ fn profile_or_hint() -> Result<fan_ec::Profile, String> {
     parse_profile(&text)
 }
 
-fn helper() -> Result<PathBuf, String> {
-    std::env::current_exe().map_err(|error| format!("Cannot locate helper executable: {error}"))
-}
-
 pub fn parse_points(spec: &str) -> Result<Vec<Point>, String> {
     let mut points = Vec::new();
     for item in spec.split(',').filter(|item| !item.trim().is_empty()) {
@@ -1627,7 +1623,7 @@ pub fn cli_set(percent: u8) -> Result<Value, String> {
             "duty": duty,
         }),
     };
-    ensure_daemon(&helper()?)?;
+    ensure_daemon()?;
     ask(&request)
 }
 
@@ -1653,7 +1649,7 @@ pub fn cli_curve(spec: &str, source: &str) -> Result<Value, String> {
             "source": source,
         }),
     };
-    ensure_daemon(&helper()?)?;
+    ensure_daemon()?;
     ask(&request)
 }
 
@@ -1667,22 +1663,23 @@ pub fn cli_auto() -> Result<Value, String> {
         if !privileged_recovery_pending() {
             return Ok(json!({"ok": true, "note": "Fan daemon not running; firmware controls fans"}));
         }
-        ensure_daemon(&helper()?)?;
+        ensure_daemon()?;
     }
     let restored = ask(&request)?;
     let _ = ask(&json!({"action": "fan_stop"}));
     Ok(restored)
 }
 
-pub fn ensure_daemon(helper: &Path) -> Result<(), String> {
+pub fn ensure_daemon() -> Result<(), String> {
     if UnixStream::connect(SOCKET).is_ok() {
         return Ok(());
     }
     let pkexec = linux::find_bin("pkexec", &["/usr/bin", "/bin", "/usr/local/bin"], true)
         .ok_or_else(|| "pkexec not found; install 'pkexec' or 'policykit-1'".to_owned())?;
+    let prefix = linux::self_prefix()?;
     let mut child = std::process::Command::new(pkexec)
         .args(["--disable-internal-agent"])
-        .arg(helper)
+        .args(&prefix)
         .arg("--fan-daemon")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

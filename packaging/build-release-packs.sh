@@ -260,11 +260,20 @@ EOF
 set -e
 case "$1" in
     remove|upgrade|deconfigure)
-        # Bundled builds run through our glibc loader, so comm/exe is ld-linux
-        # rather than revo-ctrl-*; match the program path in /proc cmdline.
+        # Bundled builds run through our glibc loader. Match only the process
+        # entry: argv[0] for native binaries, or loader token 4 (real ELF).
         for p in /proc/[0-9]*; do
             [ -r "$p/cmdline" ] || continue
-            if { tr '\0' '\n' < "$p/cmdline"; } 2>/dev/null | grep -qE '(^|/)revo-ctrl-(daemon|ui)$'; then
+            if { tr '\0' '\n' < "$p/cmdline"; } 2>/dev/null | awk '
+                NR == 1 { a0 = $0 }
+                NR == 2 { a1 = $0 }
+                NR == 4 { a3 = $0 }
+                END {
+                    if (a0 == "/usr/libexec/revo-ctrl/revo-ctrl-daemon" || a0 == "/usr/libexec/revo-ctrl/revo-ctrl-ui") exit 0
+                    if (a0 ~ /(^|\/)ld-linux-x86-64[.]so[.]2$/ && a1 == "--library-path" &&
+                        (a3 == "/usr/libexec/revo-ctrl/bin/revo-ctrl-daemon" || a3 == "/usr/libexec/revo-ctrl/bin/revo-ctrl-ui")) exit 0
+                    exit 1
+                }'; then
                 kill "${p##*/}" 2>/dev/null || true
             fi
         done

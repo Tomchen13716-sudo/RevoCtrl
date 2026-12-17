@@ -64,8 +64,9 @@ fn policy_status(dir: &Path) -> Option<Value> {
         "cur_freq_khz": number("scaling_cur_freq"),
         "epp": read("energy_performance_preference"),
         "available_epps": epps,
-        "boost": crate::turbo::global_boost(Path::new(SYSFS))
-            .or_else(|| read("boost").map(|value| value.trim() != "0")),
+        "boost": read("boost")
+            .map(|value| value.trim() != "0")
+            .or_else(|| crate::turbo::global_boost(Path::new(SYSFS))),
         "scaling_available_frequencies": frequencies,
     }))
 }
@@ -597,7 +598,41 @@ fn valid_sysfs_id(id: &str) -> bool {
         && !id.contains("..")
 }
 
+fn write_policy_boost(dir: &Path, boost: bool) -> Result<String, String> {
+    let value = if boost { "1" } else { "0" };
+    write_node(&dir.join("boost"), value)?;
+    let readback = linux::text(dir.join("boost")).unwrap_or_default();
+    if readback.trim() != value {
+        return Err(format!(
+            "Kernel did not accept boost state (wrote {value}, read '{}')",
+            readback.trim()
+        ));
+    }
+    Ok(format!("CPU boost {}", if boost { "enabled" } else { "disabled" }))
+}
+
+/// Global `cpufreq/boost` changes every policy. Use it only when this request
+/// covers all policies with one value; otherwise report an error instead of
+/// silently overwriting another policy's boost setting.
+fn global_boost_scope(requested: &[(String, bool)], all_policies: &[String]) -> Result<bool, String> {
+    let Some(first) = requested.first() else {
+        return Err("No CPU boost request".to_owned());
+    };
+    if requested.iter().any(|(_, value)| *value != first.1) {
+        return Err("Conflicting CPU boost values across policies".to_owned());
+    }
+    let covers_all = !all_policies.is_empty()
+        && all_policies.iter().all(|id| requested.iter().any(|(requested_id, _)| requested_id == id));
+    if !covers_all {
+        return Err(
+            "Per-policy boost node is unavailable; change CPU Boost for all policies together".to_owned()
+        );
+    }
+    Ok(first.1)
+}
+
 fn apply_cpu(request: &CpuRequest, report: &mut Report) {
+    let mut global_boost_requests: Vec<(String, bool)> = Vec::new();
     for policy in &request.policies {
         if !valid_sysfs_id(&policy.id) {
             report.record(&format!("cpu/{}", policy.id), Err("Invalid policy id".to_owned()));
@@ -667,12 +702,34 @@ fn apply_cpu(request: &CpuRequest, report: &mut Report) {
             );
         }
         if let Some(boost) = policy.boost {
-            report.record(
-                &format!("cpu/{}/boost", policy.id),
+            if dir.join("boost").exists() {
+                report.record(&format!("cpu/{}/boost", policy.id), write_policy_boost(&dir, boost));
+            } else {
+                global_boost_requests.push((policy.id.clone(), boost));
+            }
+        }
+    }
+    if !global_boost_requests.is_empty() {
+        let all_policies: Vec<String> = linux::entries(sys(CPU_FREQ_DIR))
+            .into_iter()
+            .filter(|path| path.is_dir())
+            .filter_map(|path| {
+                let name = linux::name(&path);
+                (valid_sysfs_id(name) && name.starts_with("policy")).then(|| name.to_owned())
+            })
+            .collect();
+        match global_boost_scope(&global_boost_requests, &all_policies) {
+            Ok(boost) => report.record(
+                "cpu/boost",
                 crate::turbo::set_boost(Path::new(SYSFS), boost).map(|()| {
                     format!("CPU boost {}", if boost { "enabled" } else { "disabled" })
                 }).map_err(|error| error.to_string()),
-            );
+            ),
+            Err(error) => {
+                for (id, _) in &global_boost_requests {
+                    report.record(&format!("cpu/{id}/boost"), Err(error.clone()));
+                }
+            }
         }
     }
     for (node, mode) in [
@@ -915,11 +972,11 @@ fn power_governor_index(pid: i32) -> Option<String> {
     if pid <= 1 || pid == std::process::id() as i32 {
         return None;
     }
-    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let mut args = bytes.split(|&b| b == 0);
-    args.next()?;
-    (args.next()? == b"--gpu-power-governor").then_some(())?;
-    let index = std::str::from_utf8(args.next()?).ok()?.parse::<u32>().ok()?;
+    let args = linux::process_args(pid as u32)?;
+    if args.first().map(|arg| arg.as_slice()) != Some(&b"--gpu-power-governor"[..]) {
+        return None;
+    }
+    let index = std::str::from_utf8(args.get(1)?).ok()?.parse::<u32>().ok()?;
     Some(index.to_string())
 }
 
@@ -992,8 +1049,14 @@ fn parse_gpu_power_profile(output: &str, fields: &str) -> Option<GpuPowerProfile
     let min_w = parse("power.min_limit")?;
     let max_w = parse("power.max_limit").filter(|value| *value > min_w)?;
     let limit = parse("power.limit");
-    let default_w = parse("power.default_limit").or(limit).unwrap_or(95.0).clamp(min_w, max_w);
-    let enforced_w = parse("enforced.power.limit").or(limit).unwrap_or(default_w);
+    // Never invent an enforced ceiling from a default. This probe is only
+    // accepted when the driver actually reports one (via enforced.* or limit);
+    // otherwise try_gpu_power_profile continues with simpler column sets.
+    let enforced_w = parse("enforced.power.limit").or(limit)?;
+    if !(min_w..=max_w + 0.5).contains(&enforced_w) {
+        return None;
+    }
+    let default_w = parse("power.default_limit").or(limit)?.clamp(min_w, max_w);
     Some(GpuPowerProfile {
         min_w,
         max_w,
@@ -1027,18 +1090,8 @@ fn try_gpu_power_profile(index: &str) -> Result<GpuPowerProfile, String> {
     Err(last_error)
 }
 
-fn gpu_power_profile(index: &str) -> GpuPowerProfile {
-    try_gpu_power_profile(index).unwrap_or(GpuPowerProfile {
-        min_w: 5.0,
-        max_w: 175.0,
-        default_w: 95.0,
-        enforced_w: 95.0,
-    })
-}
-
-fn gpu_power_limits(index: &str) -> (f64, f64) {
-    let profile = gpu_power_profile(index);
-    (profile.min_w, profile.max_w)
+fn gpu_power_limits(index: &str) -> Result<(f64, f64), String> {
+    try_gpu_power_profile(index).map(|profile| (profile.min_w, profile.max_w))
 }
 
 const ACPI_CALL_PATH: &str = "/proc/acpi/call";
@@ -1090,19 +1143,14 @@ fn plan_uniwill_ctgp_db(
     }
 }
 
-/// Uniwill/Tongfang-class barebones are sold under several brands and share
-/// the INOU/NPCF ACPI interface. Probe only known vendors, or any host where
-/// acpi_call is already loaded (capability evidence on unknown brands).
-fn is_uniwill_brand_host() -> bool {
-    const BRANDS: [&str; 9] = [
-        "MECHREVO", "TONGFANG", "UNIWILL", "XMG", "SCHENKER", "ELUKTRONICS", "TUXEDO",
-        "HASEE", "MACHENIKE",
-    ];
-    ["sys_vendor", "board_vendor", "board_name", "product_name"].iter().any(|field| {
-        linux::text(Path::new("/sys/class/dmi/id").join(field)).is_some_and(|value| {
-            let value = value.to_ascii_uppercase();
-            BRANDS.iter().any(|brand| value.contains(brand))
-        })
+/// Boards on which the INOU/NPCF EC register protocol has been verified.
+/// Brand/vendor strings and a loaded acpi_call module only prove that ACPI
+/// methods exist, not that the EC addresses mean the same thing.
+const UNIWILL_EC_WRITE_BOARDS: &[&str] = &["CANGLONG Series-X6xR55xY"];
+
+fn is_verified_uniwill_board() -> bool {
+    linux::text(Path::new("/sys/class/dmi/id/board_name")).is_some_and(|name| {
+        UNIWILL_EC_WRITE_BOARDS.iter().any(|board| name.trim().eq_ignore_ascii_case(board))
     })
 }
 
@@ -1188,7 +1236,9 @@ struct UniwillCapsState {
 }
 
 fn read_uniwill_caps(profile: &GpuPowerProfile) -> Result<Option<UniwillCapsState>, String> {
-    if !is_uniwill_brand_host() && !Path::new(ACPI_CALL_PATH).exists() {
+    // Unknown boards keep the generic NVIDIA path (and software governor);
+    // only a verified board may enter the fixed-register EC write path.
+    if !is_verified_uniwill_board() {
         return Ok(None);
     }
     let gfid = match acpi_call_int("\\_SB.INOU.ECRR 0x07D2") {
@@ -1265,7 +1315,7 @@ fn try_unlock_uniwill_gpu_power(index: &str, target_w: f64, profile: &GpuPowerPr
         acpi_call_raw(&format!("\\_SB.INOU.PWDB 0x{:x}", u64::from(plan.db_w) * 8))?;
         acpi_call_raw("\\_SB.PCI0.SBRG.EC0._Q84")?;
         // The NPCF/EC readback contract is specific to this board.
-        if linux::text(Path::new("/sys/class/dmi/id/board_name")).as_deref() == Some("CANGLONG Series-X6xR55xY") {
+        if is_verified_uniwill_board() {
             let gpu = index.parse::<u32>().map_err(|e| e.to_string())?;
             return boost::confirm(gpu, target_w, plan).map(Some);
         }
@@ -1406,7 +1456,7 @@ pub fn run_power_governor(index: &str) -> Result<(), String> {
     lock.set_len(0).and_then(|_| lock.rewind())
         .and_then(|_| writeln!(lock, "{}", std::process::id()))
         .map_err(|error| format!("governor: {error}"))?;
-    let (min_w, max_w) = gpu_power_limits(index);
+    let (min_w, max_w) = gpu_power_limits(index)?;
     let min_mem_mhz = gpu_min_mem_clock(index);
     let mut applied: Option<(u64, u64)> = None;
     let mut mem_clamped = false;
@@ -1514,8 +1564,7 @@ pub fn run_power_governor(index: &str) -> Result<(), String> {
 }
 
 fn spawn_power_governor(index: &str) -> Result<(), String> {
-    let helper = std::env::current_exe().map_err(|error| format!("governor: {error}"))?;
-    let mut command = Command::new(helper);
+    let mut command = linux::self_command().map_err(|error| format!("governor: {error}"))?;
     command
         .args(["--gpu-power-governor", index])
         .stdin(Stdio::null())
@@ -2606,7 +2655,29 @@ mod tests {
             "5, 175, 95, [N/A]",
             "power.min_limit,power.max_limit,power.default_limit,enforced.power.limit",
         )
-        .is_some());
+        .is_none());
+        let legacy = parse_gpu_power_profile(
+            "5, 175, 95, 80",
+            "power.min_limit,power.max_limit,power.default_limit,power.limit",
+        )
+        .unwrap();
+        assert_eq!((legacy.enforced_w, legacy.default_w), (80.0, 95.0));
+        let minimal = parse_gpu_power_profile(
+            "5, 130, 80",
+            "power.min_limit,power.max_limit,power.limit",
+        )
+        .unwrap();
+        assert_eq!((minimal.min_w, minimal.max_w, minimal.enforced_w), (5.0, 130.0, 80.0));
+        assert!(parse_gpu_power_profile(
+            "5, 175, [N/A], [N/A]",
+            "power.min_limit,power.max_limit,power.default_limit,power.limit",
+        )
+        .is_none());
+        assert!(parse_gpu_power_profile(
+            "5, 175, 95, 180",
+            "power.min_limit,power.max_limit,power.default_limit,enforced.power.limit",
+        )
+        .is_none());
         assert!(parse_gpu_power_profile("[N/A], [N/A]", "power.min_limit,power.max_limit").is_none());
     }
 

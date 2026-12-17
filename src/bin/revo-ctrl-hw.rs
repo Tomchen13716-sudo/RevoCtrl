@@ -48,8 +48,7 @@ fn number(text: &str) -> Result<u32, Boxed> {
 }
 
 fn cooler_call(request: Value) -> Result<Value, Boxed> {
-    let helper = std::env::current_exe().map_err(|e| -> Boxed { e.into() })?;
-    cooler::cli_request(&helper, request).map_err(|e| -> Boxed { e.into() })
+    cooler::cli_request(request).map_err(|e| -> Boxed { e.into() })
 }
 
 fn main() -> ExitCode {
@@ -98,9 +97,8 @@ fn main() -> ExitCode {
                             .map(|()| serde_json::json!({ "ok": true, "profile": arg }))
                     })
                     .boxed(),
-                "--fan-ensure" => std::env::current_exe()
+                "--fan-ensure" => fan::ensure_daemon()
                     .map_err(|e| -> Boxed { e.into() })
-                    .and_then(|helper| fan::ensure_daemon(&helper).map_err(|e| -> Boxed { e.into() }))
                     .map(|()| serde_json::json!({ "ok": true })),
                 "--cooler-status" => cooler_call(serde_json::json!({"action": "list"})),
                 "--cooler-scan" => cooler_call(serde_json::json!({"action": "scan"})),

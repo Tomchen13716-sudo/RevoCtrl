@@ -812,12 +812,12 @@ pub fn ask(request: &Value) -> Result<Value, String> {
         .map_err(|error| format!("Invalid cooler reply: {error}"))
 }
 
-pub fn ensure_daemon(helper: &std::path::Path) -> Result<(), String> {
+pub fn ensure_daemon() -> Result<(), String> {
     if std::os::unix::net::UnixStream::connect(socket_path()).is_ok() {
         return Ok(());
     }
     let _ = std::fs::remove_file(socket_path());
-    std::process::Command::new(helper)
+    crate::linux::self_command()?
         .arg("--cooler-daemon")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -833,8 +833,8 @@ pub fn ensure_daemon(helper: &std::path::Path) -> Result<(), String> {
     Err("Cooler daemon did not become ready within 15s".to_owned())
 }
 
-pub fn cli_request(helper: &std::path::Path, request: Value) -> Result<Value, String> {
-    ensure_daemon(helper)?;
+pub fn cli_request(request: Value) -> Result<Value, String> {
+    ensure_daemon()?;
     ask(&request)
 }
 

@@ -45,11 +45,11 @@
 - **前提**：需要 NVIDIA 專有驅動與 `nvidia-smi`（核心層廠商驅動不隨包分發）。
 
 #### 1. CPU 品牌（Intel／AMD）
-- **通用調校（兩家皆支援）**：CPU 頻率／調控器／EPP／Boost、標準核心 `powercap` RAPL 功耗限制。Boost 自動偵測 Intel `intel_pstate/no_turbo`（反向語意）與 AMD／通用 `cpufreq/boost`；`amd_pstate` 專屬 status／動態 EPP 節點不存在時介面隱藏對應列。
+- **通用調校（兩家皆支援）**：CPU 頻率／調控器／EPP／Boost、標準核心 `powercap` RAPL 功耗限制。Boost 自動偵測 Intel `intel_pstate/no_turbo`（反向語意）與 AMD／通用 `cpufreq/boost`；`amd_pstate` 專屬 status／動態 EPP 節點不存在時介面隱藏對應列。僅暴露全域 Boost 開關的平台，只有請求涵蓋全部 CPU Policy 且值一致時才寫入；局部或互相衝突的單一策略 Boost 請求會如實回報錯誤。
 - **AMD 專屬調校**：SMU／進階功耗調校與 PBO／Curve Optimizer 依賴 `ryzen_smu` 核心驅動或 `ryzenadj`／`ryzenadj-ng`；驅動就緒時啟用，缺失時顯示不可用。
 
 #### 2. 主機板／模具品牌（EC 與風扇）
-- **同方／Uniwill EC 能力查詢**：辨識 MECHREVO、Tongfang、Uniwill、XMG、SCHENKER、ELUKTRONICS、TUXEDO、HASEE、MACHENIKE 等品牌；其他品牌若暴露 `/proc/acpi/call` 同樣啟用 Uniwill EC 探測，不因品牌名稱不在清單而全面停用。
+- **同方／Uniwill EC 能力查詢與寫入**：固定暫存器 EC 路徑僅在已驗證的主板名稱上啟用（目前為 `CANGLONG Series-X6xR55xY`）。其他同方／Uniwill 品牌機型使用標準核心路徑；品牌字串或 `/proc/acpi/call` 存在本身不會開啟固定暫存器 EC 路徑。
 - **其他品牌／模具**：燈控依賴 ITE 8291/8233 USB HID 與特定 `report_descriptor`，僅同款控制器可用；風扇依 `/dev/tuxedo_io` → 標準 `hwmon` PWM → `ec_sys`（需在 `/etc/revo-ctrl/fan-ec` 提供機型 EC 設定）三級回退。
 - **燈光控制（不相容）**：`src/lighting.rs` 硬編碼比對了 ITE 8291/8233 的 USB HID 裝置（`048d:600b`／`048d:7001`）及特定的 `report_descriptor`，僅支援搭載同款 ITE 控制器之機械革命／同方（Tongfang）／Uniwill 模具，其他模具無法辨識。
 - **風扇控制（部分相容）**：`src/fan.rs` 依以下優先順序自動退回：
@@ -77,7 +77,7 @@
 sudo apt install ./releases/revo-ctrl_*_amd64.deb
 ```
 
-> 套件已內含 glibc 載入器、全部共用函式庫與後備字型，無需安裝任何執行期函式庫；僅使用系統內建 `pkexec`／polkit 做按需提權（桌面發行版預設已有）。隨時可透過 `sudo apt remove revo-ctrl` 完整移除。
+> 套件已內含 glibc 載入器、全部共用函式庫與後備字型，無需安裝任何執行期函式庫；系統授權相依 `pkexec`／polkit 仍會單獨檢查，缺少時透過系統套件管理器補裝（桌面發行版預設已有）。隨時可透過 `sudo apt remove revo-ctrl` 完整移除。
 
 ### 方式二：全主流發行版一鍵自解壓安裝檔（`.run`）
 
@@ -104,7 +104,7 @@ cd revo-ctrl-*-linux-x86_64-setup
 - 完整解除安裝：`sudo /usr/local/libexec/revo-ctrl/uninstall.sh`
 
 ### 環境需求與限制說明
-- **架構與離線執行**：僅支援 `x86_64` Linux（不支援 ARM64）。發行包自帶 `lib/ld-linux-x86-64.so.2`、55 個共用函式庫閉包與 DejaVu／WQY 字型，正常安裝與使用**無需連網**，也無需安裝系統執行期函式庫。
+- **架構與離線執行**：僅支援 `x86_64` Linux（不支援 ARM64）。發行包自帶 `lib/ld-linux-x86-64.so.2`、55 個共用函式庫閉包與 DejaVu／WQY 字型，正常執行**無需安裝系統執行期函式庫**；若系統缺少 `pkexec`／polkit，安裝器會透過套件管理器補裝（此步驟可能需要連網）。
 - **仍屬系統級前置**：`pkexec`／polkit（常規桌面發行版預設已裝；缺失時安裝腳本會嘗試透過系統套件管理器補齊）；GPU 控制需要 NVIDIA 專有驅動，AMD PBO／SMU 需要 `ryzen_smu` 核心模組（核心驅動不隨包分發）。
 - **體積**：比非捆綁版大約多 20 MB。
 - **系統匣圖示顯示**：KDE Plasma、XFCE、Cinnamon 原生支援系統匣圖示；原生 GNOME 需安裝 AppIndicator 擴充功能才可顯示（不影響從應用程式選單或終端機開啟主視窗）。

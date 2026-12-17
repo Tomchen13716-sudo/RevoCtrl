@@ -45,11 +45,11 @@
 - **前提**：需要 NVIDIA 专有驱动与 `nvidia-smi`（驱动本身属系统内核级前置，不随包分发）。
 
 #### 1. CPU 品牌（Intel / AMD）
-- **通用调校（两家均支持）**：CPU 频率 / 调速器（governor）/ EPP / Boost、标准内核 `powercap` RAPL 功耗限制（`/sys/class/powercap`）。Boost 自动探测 Intel `intel_pstate/no_turbo`（反向语义）与 AMD/通用 `cpufreq/boost`；`amd_pstate` 专属的 status / 动态 EPP 节点不存在时界面隐藏对应行，不会显示无效控件。
+- **通用调校（两家均支持）**：CPU 频率 / 调速器（governor）/ EPP / Boost、标准内核 `powercap` RAPL 功耗限制（`/sys/class/powercap`）。Boost 自动探测 Intel `intel_pstate/no_turbo`（反向语义）与 AMD/通用 `cpufreq/boost`；`amd_pstate` 专属的 status / 动态 EPP 节点不存在时界面隐藏对应行，不会显示无效控件。仅暴露全局 Boost 开关的平台，只有请求覆盖全部 CPU Policy 且值一致时才写入；局部或互相冲突的单策略 Boost 请求会如实报错。
 - **AMD 专属调校**：SMU 与功耗高级调校（以及 `src/pbo.rs` 中的 PBO / Curve Optimizer）依赖 `ryzen_smu` 内核驱动（`/sys/kernel/ryzen_smu_drv`）或 `ryzenadj` / `ryzenadj-ng` 工具；驱动就绪时启用，缺失时按不可用显示。
 
 #### 2. 主板/模具品牌（EC 与风扇）
-- **同方/Uniwill EC 能力查询**：识别 MECHREVO、Tongfang、Uniwill、XMG、SCHENKER、ELUKTRONICS、TUXEDO、HASEE、MACHENIKE 等品牌；其他品牌若暴露 `/proc/acpi/call`（ACPI 方法），同样启用 Uniwill EC 能力探测，不会因品牌名不在列表而被一刀切关闭。
+- **同方/Uniwill EC 能力查询与写入**：固定寄存器 EC 路径仅在已验证的主板名称上启用（当前为 `CANGLONG Series-X6xR55xY`）。其他同方/Uniwill 品牌机型使用标准内核路径；品牌字符串或 `/proc/acpi/call` 存在本身不会开启固定寄存器 EC 路径。
 - **其他品牌/模具**：灯控 `src/lighting.rs` 依赖 ITE 8291/8233 USB HID（`048d:600b` / `048d:7001`）及特定 `report_descriptor`，仅同款 ITE 控制器可用；风扇按 `/dev/tuxedo_io` → 标准 `hwmon` PWM → `ec_sys`（需在 `/etc/revo-ctrl/fan-ec` 提供机型 EC 配置）三级回退。
 - **灯光控制（不兼容）**：`src/lighting.rs` 硬编码匹配了 ITE 8291/8233 的 USB HID 设备（`048d:600b` / `048d:7001`）及特定的 `report_descriptor`，仅支持搭载同款 ITE 控制器的机械革命 / 同方（Tongfang）/ Uniwill 模具，其他模具无法识别。
 - **风扇控制（部分兼容）**：`src/fan.rs` 按以下优先级自动回退：
@@ -77,7 +77,7 @@
 sudo apt install ./releases/revo-ctrl_*_amd64.deb
 ```
 
-> 包内已包含 glibc 加载器、全部共享库与后备字体，无需安装任何运行库；仅使用系统自带的 `pkexec`/polkit 做按需提权（桌面发行版默认已有）。随时可通过 `sudo apt remove revo-ctrl` 完整卸载。
+> 包内已包含 glibc 加载器、全部共享库与后备字体，无需安装任何运行库；系统授权依赖 `pkexec`/polkit 仍会单独检查，缺失时通过系统包管理器补装（桌面发行版默认已有）。随时可通过 `sudo apt remove revo-ctrl` 完整卸载。
 
 ### 方式二：全主流发行版一键自解压安装包（`.run`）
 
@@ -104,7 +104,7 @@ cd revo-ctrl-*-linux-x86_64-setup
 - 完整卸载：`sudo /usr/local/libexec/revo-ctrl/uninstall.sh`
 
 ### 环境要求与限制说明
-- **架构与离线运行**：仅支持 `x86_64` Linux（不支持 ARM64）。发布包自带 `lib/ld-linux-x86-64.so.2`、55 个共享库闭包及 DejaVu/WQY 字体，正常使用与安装**无需联网**、也无需安装系统运行库。
+- **架构与离线运行**：仅支持 `x86_64` Linux（不支持 ARM64）。发布包自带 `lib/ld-linux-x86-64.so.2`、55 个共享库闭包及 DejaVu/WQY 字体，正常运行**无需安装系统运行库**；若系统缺少 `pkexec`/polkit，安装器会通过包管理器补装（此步骤可能需要联网）。
 - **仍属系统级前置的项**：`pkexec`/polkit（常规桌面发行版默认已装；缺失时安装脚本会尝试通过系统包管理器补齐）；GPU 控制需要 NVIDIA 专有驱动，AMD PBO/SMU 需要 `ryzen_smu` 内核模块（内核驱动无法随包分发）。
 - **体积**：比非捆绑版大约多 20 MB（glibc 与 Mesa/GTK/D-Bus 等完整闭包）。
 - **系统托盘可见性**：KDE Plasma、XFCE、Cinnamon 原生显示托盘图标；原生 GNOME 需安装 AppIndicator 扩展才能看到系统托盘（不影响从应用菜单或终端打开主界面）。

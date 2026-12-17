@@ -251,8 +251,78 @@ install_deps_zypper() {
     fi
 }
 
+# Bundled runtime ships the shared libraries/GUI stack, but pkexec and the
+# polkit daemon are host system services and must still be checked separately.
+install_auth_deps() {
+    local p
+    local pkgs=()
+    case "$PKG_MGR" in
+        apt)
+            if apt-cache show pkexec >/dev/null 2>&1 && apt-cache show polkitd >/dev/null 2>&1; then
+                pkgs=(pkexec polkitd)
+            else
+                pkgs=(policykit-1)
+            fi
+            ;;
+        pacman|dnf|zypper) pkgs=(polkit) ;;
+        *) return 0 ;;
+    esac
+    local missing=()
+    case "$PKG_MGR" in
+        apt)
+            for p in "${pkgs[@]}"; do
+                dpkg-query -W -f='${Status}\n' "$p" 2>/dev/null | grep -qx "install ok installed" || missing+=("$p")
+            done
+            if (( ${#missing[@]} > 0 )); then
+                info "Installing missing system authorization packages via apt: ${missing[*]}"
+                as_root apt-get update
+                as_root apt-get install -y --no-install-recommends "${missing[@]}"
+            else
+                ok "System authorization packages (pkexec/polkit) are already installed."
+            fi
+            ;;
+        pacman)
+            for p in "${pkgs[@]}"; do
+                pacman -Qi "$p" >/dev/null 2>&1 || missing+=("$p")
+            done
+            if (( ${#missing[@]} > 0 )); then
+                info "Installing missing system authorization packages via pacman: ${missing[*]}"
+                as_root pacman -Sy --needed --noconfirm "${missing[@]}"
+            else
+                ok "System authorization packages (polkit/pkexec) are already installed."
+            fi
+            ;;
+        dnf)
+            for p in "${pkgs[@]}"; do
+                rpm -q "$p" >/dev/null 2>&1 || missing+=("$p")
+            done
+            if (( ${#missing[@]} > 0 )); then
+                info "Installing missing system authorization packages via dnf: ${missing[*]}"
+                as_root dnf install -y "${missing[@]}"
+            else
+                ok "System authorization packages (polkit) are already installed."
+            fi
+            ;;
+        zypper)
+            for p in "${pkgs[@]}"; do
+                rpm -q "$p" >/dev/null 2>&1 || missing+=("$p")
+            done
+            if (( ${#missing[@]} > 0 )); then
+                info "Installing missing system authorization packages via zypper: ${missing[*]}"
+                as_root zypper --non-interactive install --no-recommends "${missing[@]}"
+            else
+                ok "System authorization packages (polkit) are already installed."
+            fi
+            ;;
+    esac
+}
+
 if [[ "$MODE" == "prebuilt" && $HAS_BUNDLE -eq 1 ]]; then
     ok "Bundled runtime (glibc, libraries, fonts) detected; skipping system library packages."
+    install_auth_deps
+    if ! command -v pkexec >/dev/null 2>&1; then
+        warn "pkexec is still missing; install pkexec/polkit before using elevated hardware controls."
+    fi
 else
     case "$PKG_MGR" in
         apt) install_deps_apt ;;
@@ -344,16 +414,19 @@ ok "Verified binary runtime libraries."
 
 # 4. Stop existing instances & install system-wide
 # Bundled builds run through our glibc loader, so comm/exe is ld-linux rather
-# than revo-ctrl-*; match the program path in /proc/<pid>/cmdline instead.
+# than revo-ctrl-*. Match only the process entry (argv[0] for native binaries,
+# or the loader's real-ELF argument), never arbitrary argument values.
 revo_procs() {
-    local p tok
+    local p a0 a1 a2 a3
     for p in /proc/[0-9]*; do
         [ -r "$p/cmdline" ] || continue
-        while IFS= read -r -d '' tok; do
-            case "$tok" in
-                */revo-ctrl-daemon|*/revo-ctrl-ui) echo "${p##*/}"; break ;;
-            esac
-        done < "$p/cmdline" 2>/dev/null
+        a0="" a1="" a2="" a3=""
+        { IFS= read -r -d '' a0 && IFS= read -r -d '' a1 && IFS= read -r -d '' a2 && IFS= read -r -d '' a3; } < "$p/cmdline" 2>/dev/null || true
+        if [[ "$a0" == "$INSTALL_LIBEXEC/revo-ctrl-daemon" || "$a0" == "$INSTALL_LIBEXEC/revo-ctrl-ui" ]] \
+           || { [[ "$a0" == */ld-linux-x86-64.so.2 && "$a1" == "--library-path" ]] \
+                && [[ "$a3" == "$INSTALL_LIBEXEC/bin/revo-ctrl-daemon" || "$a3" == "$INSTALL_LIBEXEC/bin/revo-ctrl-ui" ]]; }; then
+            echo "${p##*/}"
+        fi
     done
 }
 if [[ -n "$(revo_procs)" ]]; then

@@ -41,15 +41,15 @@ A lightweight, native Linux laptop performance, cooling, RGB, and hardware monit
 #### 0. GPU Generations (NVIDIA RTX 30 / 40 / 50 series)
 - **Adapted for RTX 30 (Ampere), 40 (Ada), and 50 (Blackwell)**: power limits, SM/memory clock locks, and monitoring all use NVIDIA's `nvidia-smi` / NVML interfaces, with no model whitelist per generation.
 - **Field compatibility**: probes both `enforced.power.limit` and the older-driver `power.limit`; either one is enough to read the power profile and constraints. The monitor path accepts both key sets too.
-- **Fallback when restricted**: if the driver/OEM refuses a direct power-limit write (common on laptops), the UI falls back to the SM-clock governor to track the target draw; unsupported or unexposed controls show as unavailable rather than reporting success.
+- **Fallback when restricted**: if the driver/OEM refuses a direct power-limit write (common on laptops), the UI falls back to the SM-clock governor to track the target draw; unsupported or unexposed controls show as unavailable rather than reporting success. A power profile is accepted only when the driver actually reports an enforced ceiling, so missing readback is never replaced with a guessed wattage.
 - **Prerequisite**: NVIDIA proprietary driver and `nvidia-smi` (kernel-level vendor driver, not bundled).
 
 #### 1. CPU Vendors (Intel / AMD)
-- **General tuning (both)**: frequency / governor / EPP / Boost and standard kernel `powercap` RAPL limits (`/sys/class/powercap`). Boost auto-detects Intel `intel_pstate/no_turbo` (inverted) and AMD/generic `cpufreq/boost`; `amd_pstate`-only status / dynamic EPP rows are hidden when their sysfs nodes are absent.
+- **General tuning (both)**: frequency / governor / EPP / Boost and standard kernel `powercap` RAPL limits (`/sys/class/powercap`). Boost auto-detects Intel `intel_pstate/no_turbo` (inverted) and AMD/generic `cpufreq/boost`; `amd_pstate`-only status / dynamic EPP rows are hidden when their sysfs nodes are absent. On platforms that expose only a global boost switch, a boost request is applied only when it covers every CPU policy with the same value; partial or conflicting per-policy requests are reported as errors.
 - **AMD-specific tuning**: SMU / advanced power tuning and PBO / Curve Optimizer (`src/pbo.rs`) require the `ryzen_smu` kernel driver (`/sys/kernel/ryzen_smu_drv`) or `ryzenadj` / `ryzenadj-ng`; enabled when present, shown unavailable otherwise.
 
 #### 2. Board / Chassis Brands (EC & Fans)
-- **Uniwill EC capability queries**: recognized brands include MECHREVO, Tongfang, Uniwill, XMG, SCHENKER, ELUKTRONICS, TUXEDO, HASEE, and MACHENIKE; any other brand exposing `/proc/acpi/call` also gets Uniwill EC probing instead of being disabled by name.
+- **Uniwill EC capability queries and writes**: the fixed-register EC path is enabled only on board names verified for this protocol (currently `CANGLONG Series-X6xR55xY`). Other Uniwill/Tongfang-branded machines use the standard kernel paths; brand strings or `/proc/acpi/call` alone never open the fixed-register EC path.
 - **Other brands/chassis**: RGB (`src/lighting.rs`) depends on ITE 8291/8233 USB HID (`048d:600b` / `048d:7001`) and a specific `report_descriptor`, so only the same ITE controller works; fans fall back `/dev/tuxedo_io` → standard `hwmon` PWM → `ec_sys` (needs a model EC profile in `/etc/revo-ctrl/fan-ec`).
 - **RGB Lighting (Incompatible)**: `src/lighting.rs` hardcodes matching for ITE 8291/8233 USB HID devices (`048d:600b` / `048d:7001`) and specific `report_descriptor` structures. Only MECHREVO / Tongfang / Uniwill chassis equipped with the same ITE controller are supported; other chassis will not be recognized.
 - **Fan Control (Partially Compatible)**: `src/fan.rs` automatically falls back in the following priority order:
@@ -77,7 +77,7 @@ Double-click `revo-ctrl_<version>_amd64.deb` in your software center, or run:
 sudo apt install ./releases/revo-ctrl_*_amd64.deb
 ```
 
-> The package bundles the glibc loader, all shared libraries, and fallback fonts—no runtime libraries need installing. Only the system-provided `pkexec`/polkit is used for on-demand privilege escalation (present by default on desktop distros). Uninstall anytime with `sudo apt remove revo-ctrl`.
+> The package bundles the glibc loader, all shared libraries, and fallback fonts—no runtime libraries need installing. System authorization packages (`pkexec`/polkit) are still checked and, if missing, installed with your package manager (present by default on desktop distros). Uninstall anytime with `sudo apt remove revo-ctrl`.
 
 ### Option 2: Universal Linux One-Click Installer (`.run`)
 

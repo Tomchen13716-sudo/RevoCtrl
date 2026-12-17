@@ -11,17 +11,17 @@ as_root() {
 
 echo "Stopping running RevoCtrl instances..."
 # Bundled builds run through our glibc loader, so comm/exe is ld-linux rather
-# than revo-ctrl-*; match the program path in /proc/<pid>/cmdline instead.
+# than revo-ctrl-*. Match only the process entry, never arbitrary arguments.
+INSTALL_LIBEXEC="/usr/local/libexec/revo-ctrl"
 for p in /proc/[0-9]*; do
     [ -r "$p/cmdline" ] || continue
-    while IFS= read -r -d '' tok; do
-        case "$tok" in
-            */revo-ctrl-daemon|*/revo-ctrl-ui)
-                kill "${p##*/}" 2>/dev/null || true
-                break
-                ;;
-        esac
-    done < "$p/cmdline" 2>/dev/null
+    a0="" a1="" a2="" a3=""
+    { IFS= read -r -d '' a0 && IFS= read -r -d '' a1 && IFS= read -r -d '' a2 && IFS= read -r -d '' a3; } < "$p/cmdline" 2>/dev/null || true
+    if [[ "$a0" == "$INSTALL_LIBEXEC/revo-ctrl-daemon" || "$a0" == "$INSTALL_LIBEXEC/revo-ctrl-ui" ]] \
+       || { [[ "$a0" == */ld-linux-x86-64.so.2 && "$a1" == "--library-path" ]] \
+            && [[ "$a3" == "$INSTALL_LIBEXEC/bin/revo-ctrl-daemon" || "$a3" == "$INSTALL_LIBEXEC/bin/revo-ctrl-ui" ]]; }; then
+        kill "${p##*/}" 2>/dev/null || true
+    fi
 done
 
 echo "Removing RevoCtrl system files and authorization rules..."

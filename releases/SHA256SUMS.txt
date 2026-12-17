@@ -1,3 +1,3 @@
-75b39aeed675c9fb4538bfb465aa49df1b9a8cc45ec8aed2f5fbf614f00f24f1  revo-ctrl-0.2.2-linux-x86_64-setup.tar.gz
-11f50b5ece2f1bb49b2fff310b51d713ea6a379834da01a4ab72927f6aeecd02  revo-ctrl-0.2.2-linux-x86_64.run
-f5ba6c559c26fb7f450a9df47d9dc4d75f2ebd0fd3a4baf4535c2f75e44bae9b  revo-ctrl_0.2.2_amd64.deb
+cd0d01443baa3bb7dacd10d3aa502be92d8b7b53e552df4d01bf2ab822630dba  revo-ctrl-0.2.3-linux-x86_64-setup.tar.gz
+8dae8b1c86c3737aeea871a6f7c6494182b9cba3997ed738fc7e0772a0a7da92  revo-ctrl-0.2.3-linux-x86_64.run
+b6ceba3603a439004a182fb2598998b49578863f6f2698e1b3c72f6008bcf4e7  revo-ctrl_0.2.3_amd64.deb

@@ -1,8 +1,13 @@
 use serde::Serialize;
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::{self, BufRead, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Output},
     ptr,
@@ -38,6 +43,66 @@ pub fn find_bin(name: &str, trusted_dirs: &[&str], search_path: bool) -> Option<
         }
     }
     None
+}
+
+fn is_glibc_loader(path: &[u8]) -> bool {
+    Path::new(std::ffi::OsStr::from_bytes(path))
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("ld-linux"))
+}
+
+/// Program arguments from a `/proc/<pid>/cmdline` image. Bundled builds are
+/// launched as `<ld-linux> --library-path <libdir> <real-elf> <args...>`, so
+/// skip those four loader tokens; the loader rewrites the program's own argv,
+/// but procfs keeps the original command line.
+pub fn program_args_from_cmdline(cmdline: &[u8]) -> Vec<Vec<u8>> {
+    let tokens: Vec<&[u8]> = cmdline.split(|&byte| byte == 0).collect();
+    let start = if tokens.len() >= 4 && is_glibc_loader(tokens[0]) && tokens[1] == b"--library-path" {
+        4
+    } else {
+        1
+    };
+    tokens.get(start..).unwrap_or_default().iter()
+        .filter(|token| !token.is_empty())
+        .map(|token| token.to_vec())
+        .collect()
+}
+
+/// Arguments after the program entry for an arbitrary process.
+pub fn process_args(pid: u32) -> Option<Vec<Vec<u8>>> {
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    (!bytes.is_empty()).then(|| program_args_from_cmdline(&bytes))
+}
+
+/// Command prefix that re-executes this program. For bundled builds this is
+/// the bundled loader plus its `--library-path`/real-ELF tokens; a plain
+/// `current_exe()` would return ld-linux itself and reject our own flags.
+pub fn self_prefix() -> Result<Vec<OsString>, String> {
+    let current = env::current_exe().map_err(|error| format!("Cannot locate own executable: {error}"))?;
+    let name = current.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    if name.starts_with("ld-linux") {
+        let bytes = fs::read("/proc/self/cmdline").map_err(|error| format!("Cannot read own command line: {error}"))?;
+        let tokens: Vec<&[u8]> = bytes.split(|&byte| byte == 0).collect();
+        if tokens.len() >= 4 && tokens[1] == b"--library-path" && !tokens[2].is_empty() && !tokens[3].is_empty() {
+            return Ok(vec![
+                current.into_os_string(),
+                OsString::from("--library-path"),
+                OsString::from_vec(tokens[2].to_vec()),
+                OsString::from_vec(tokens[3].to_vec()),
+            ]);
+        }
+        return Err("Cannot resolve bundled program path from own command line".to_owned());
+    }
+    Ok(vec![current.into_os_string()])
+}
+
+/// A `Command` that re-executes this program through its original entry path.
+pub fn self_command() -> Result<Command, String> {
+    let prefix = self_prefix()?;
+    let mut command = Command::new(&prefix[0]);
+    command.args(&prefix[1..]);
+    Ok(command)
 }
 
 /// Run `program` with a wall-clock `timeout` (`5s`, `4s`, etc.) using coreutils `timeout` if available.
@@ -127,6 +192,22 @@ fn failed_atomic_write_leaves_previous_contents() {
     write_atomic(&path, |file| file.write_all(b"{\"new\":2}")).unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"{\"new\":2}");
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cmdline_skips_only_loader_prefix() {
+    let native = b"/usr/libexec/revo-ctrl/revo-ctrl-hw\0--fan-daemon\0";
+    assert_eq!(program_args_from_cmdline(native), vec![b"--fan-daemon".to_vec()]);
+    let bundled = b"/opt/revo/lib/ld-linux-x86-64.so.2\0--library-path\0/opt/revo/lib\0/opt/revo/bin/revo-ctrl-hw\0--gpu-power-governor\00\0";
+    assert_eq!(
+        program_args_from_cmdline(bundled),
+        vec![b"--gpu-power-governor".to_vec(), b"0".to_vec()]
+    );
+    let file_arg = b"/opt/revo/lib/ld-linux-x86-64.so.2\0--library-path\0/opt/revo/lib\0/opt/revo/bin/revo-ctrl-hw\0--fan-raw\0/opt/revo/bin/revo-ctrl-ui\0";
+    assert_eq!(
+        program_args_from_cmdline(file_arg),
+        vec![b"--fan-raw".to_vec(), b"/opt/revo/bin/revo-ctrl-ui".to_vec()]
+    );
 }
 
 pub fn legacy_config_dir() -> PathBuf {
