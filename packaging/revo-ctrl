@@ -6,6 +6,8 @@ SELF_DIR="$(dirname "$SELF_PATH")"
 
 if [[ -x "$SELF_DIR/revo-ctrl-daemon" && -x "$SELF_DIR/revo-ctrl-ui" ]]; then
     LIB_DIR="$SELF_DIR"
+elif [[ -x "$SELF_DIR/../revo-ctrl-daemon" && -x "$SELF_DIR/../revo-ctrl-ui" ]]; then
+    LIB_DIR="$(readlink -f "$SELF_DIR/..")"
 elif [[ -x "/usr/local/libexec/revo-ctrl/revo-ctrl-daemon" && -x "/usr/local/libexec/revo-ctrl/revo-ctrl-ui" ]]; then
     LIB_DIR="/usr/local/libexec/revo-ctrl"
 elif [[ -x "/usr/libexec/revo-ctrl/revo-ctrl-daemon" && -x "/usr/libexec/revo-ctrl/revo-ctrl-ui" ]]; then

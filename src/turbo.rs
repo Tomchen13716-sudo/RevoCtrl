@@ -61,6 +61,42 @@ fn detect(sysfs: &Path) -> Option<Backend> {
     }
 }
 
+fn read_backend(sysfs: &Path, backend: Backend) -> io::Result<bool> {
+    let raw = std::fs::read_to_string(sysfs.join(backend.rel_path()))?;
+    let byte = raw
+        .trim()
+        .as_bytes()
+        .first()
+        .copied()
+        .ok_or_else(|| io::Error::other("Empty kernel turbo file"))?;
+    backend.restricted_from_byte(byte)
+}
+
+/// Whether CPU turbo/boost is currently allowed, using whichever backend the
+/// kernel exposes (Intel `no_turbo` is inverted; cpufreq `boost` is direct).
+pub(crate) fn global_boost(sysfs: &Path) -> Option<bool> {
+    let backend = detect(sysfs)?;
+    read_backend(sysfs, backend).ok().map(|restricted| !restricted)
+}
+
+/// Change the system-wide turbo/boost switch for any CPU vendor. Used by the
+/// tuning path so Intel `intel_pstate/no_turbo` and AMD/generic
+/// `cpufreq/boost` are both handled without vendor-specific callers.
+pub(crate) fn set_boost(sysfs: &Path, enabled: bool) -> io::Result<()> {
+    let backend = detect(sysfs)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No CPU turbo/boost sysfs node"))?;
+    let restricted = !enabled;
+    if read_backend(sysfs, backend)? == restricted {
+        return Ok(());
+    }
+    let mut file = OpenOptions::new().write(true).open(sysfs.join(backend.rel_path()))?;
+    file.write_all(backend.bytes_for_restricted(restricted))?;
+    if read_backend(sysfs, backend)? != restricted {
+        return Err(io::Error::other("Kernel did not accept turbo/boost state"));
+    }
+    Ok(())
+}
+
 pub fn restricted(sysfs: &Path) -> Option<bool> {
     let backend = detect(sysfs)?;
     let val = text(sysfs.join(backend.rel_path()))?;

@@ -317,20 +317,21 @@ void FullView::build() {
 
         auto amd_wrap_owned = std::make_unique<WrapBox>(pal, 4.0, 4.0);
         seg_amd_pstate_.box = amd_wrap_owned.get();
-        add_kv_row(adv_cpu_box, pal, "amd_pstate", std::move(amd_wrap_owned));
+        add_kv_row(adv_cpu_box, pal, "amd_pstate", std::move(amd_wrap_owned), &row_amd_pstate_);
         sync_chip_group(seg_amd_pstate_, {
             {"active", "active"}, {"passive", "passive"}, {"guided", "guided"}, {"disabled", "disabled"}
         }, "active", [this](const std::string& sid) {
+            if (!state_->amd_pstate_available) return;
             state_->amd_status_draft = sid;
             refresh_diff_bar();
             for (auto& [aid, ab] : seg_amd_pstate_.items) ab->set_active(aid == state_->amd_status_draft);
         });
 
         entry_dyn_epp_ = add_kv_row(adv_cpu_box, pal, "dynamic_epp",
-                                    std::make_unique<TextInput>(pal, "balancer_power_density"));
+                                    std::make_unique<TextInput>(pal, "balancer_power_density"), &row_dyn_epp_);
         entry_dyn_epp_->set_width_chars(10);
         entry_dyn_epp_->set_on_change([this](const std::string& txt) {
-            if (syncing_) return;
+            if (syncing_ || !state_->dynamic_epp_available) return;
             state_->dynamic_epp_draft = txt;
             refresh_diff_bar();
         });
@@ -339,8 +340,8 @@ void FullView::build() {
 
         auto* smu_hdr = adv_cpu_box->add<Box>(pal, Orientation::Horizontal, 6.0);
         smu_hdr->set_cross_align(Align::Center);
-        auto* smu_lbl = smu_hdr->add<Label>(pal, i18n_->t("AMD SMU Power"), 12.5, true, false, false);
-        smu_lbl->set_flex_grow(1.0);
+        cpu_power_label_ = smu_hdr->add<Label>(pal, i18n_->t("AMD SMU Power"), 12.5, true, false, false);
+        cpu_power_label_->set_flex_grow(1.0);
         pill_smu_ = smu_hdr->add<Pill>(pal, "—", PillKind::Muted);
         sw_smu_en_ = smu_hdr->add<SwitchToggle>(pal, false);
         sw_smu_en_->set_on_toggle([this](bool on) {
@@ -364,8 +365,19 @@ void FullView::build() {
             });
             return sl;
         };
-        slider_smu_fast_   = add_smu_slider("Fast PPT",      10.0, 250.0, "%d W",  CapsuleTone::Amber,  &SmuDraft::fast_w);
-        slider_smu_slow_   = add_smu_slider("Slow PPT",      10.0, 250.0, "%d W",  CapsuleTone::Amber,  &SmuDraft::slow_w);
+        for (size_t i = 0; i < cpu_power_sliders_.size(); ++i) {
+            auto* slider = adv_cpu_box->add<CapsuleSlider>(pal, "", 10.0, 250.0, 0.1, CapsuleTone::Amber);
+            cpu_power_sliders_[i] = slider;
+            slider->set_on_change([this, slider, i](double watts) {
+                if (syncing_) return;
+                auto& limit = state_->cpu_power.limits[i];
+                limit.draft = std::clamp<int64_t>(std::llround(watts * 1000), limit.min_mw, limit.max_mw);
+                char text[24];
+                std::snprintf(text, sizeof(text), "%.1f W", *limit.draft / 1000.0);
+                slider->set_value_text(text);
+                refresh_diff_bar();
+            });
+        }
         slider_smu_stime_  = add_smu_slider("STAPM Time",     1.0, 120.0, "%d s",  CapsuleTone::Accent, &SmuDraft::stapm_time);
         slider_smu_sltime_ = add_smu_slider("Slow Time",      1.0, 120.0, "%d s",  CapsuleTone::Accent, &SmuDraft::slow_time);
         slider_smu_tctl_   = add_smu_slider("Tctl Temp Cap", 60.0, 105.0, "%d °C", CapsuleTone::Amber,  &SmuDraft::tctl_temp);
@@ -934,7 +946,11 @@ void FullView::build() {
         btn_gpu_apply_ = gpu_card->header_right()->add<Button>(pal, i18n_->t("Apply"), ButtonVariant::Primary);
         btn_gpu_apply_->set_visible(false);
         btn_gpu_apply_->set_on_click([this]() {
-            if (act_.apply_tuning) act_.apply_tuning(true);
+            if (state_->has_pending_gpu_diffs()) {
+                if (act_.apply_tuning) act_.apply_tuning(true);
+            } else if (state_->pending_tuning_diffs().empty() && state_->can_retry_gpu_power() && act_.retry_gpu_power) {
+                act_.retry_gpu_power();
+            }
         });
 
         lbl_gpu_live_info_ = gpu_card->body()->add<Label>(pal, "", 11.0, false, true, true);
@@ -1290,9 +1306,10 @@ void FullView::refresh_diff_bar() {
     }
     if (btn_gpu_apply_) {
         bool gpu_dirty = state_->has_pending_gpu_diffs();
-        btn_gpu_apply_->set_visible(gpu_dirty || busy);
-        btn_gpu_apply_->set_enabled(!busy && gpu_dirty);
-        btn_gpu_apply_->set_label(i18n_->t(busy ? "Applying..." : "Apply"));
+        bool retry = diffs.empty() && state_->can_retry_gpu_power();
+        btn_gpu_apply_->set_visible(gpu_dirty || retry || busy);
+        btn_gpu_apply_->set_enabled(!busy && (gpu_dirty || retry));
+        btn_gpu_apply_->set_label(i18n_->t(busy ? "Applying..." : retry ? "Retry Power" : "Apply"));
     }
 }
 
@@ -1740,30 +1757,55 @@ void FullView::refresh() {
             if (act_.notify_draft_changed) act_.notify_draft_changed();
         });
     }
-    for (auto& [aid, ab] : seg_amd_pstate_.items) {
-        ab->set_active(aid == state_->amd_status_draft);
+    if (row_amd_pstate_) row_amd_pstate_->set_visible(state_->amd_pstate_available);
+    if (row_dyn_epp_) row_dyn_epp_->set_visible(state_->dynamic_epp_available);
+    if (state_->amd_pstate_available) {
+        for (auto& [aid, ab] : seg_amd_pstate_.items) {
+            ab->set_active(aid == state_->amd_status_draft);
+        }
     }
-    if (!entry_dyn_epp_->focused() && entry_dyn_epp_->text() != state_->dynamic_epp_draft) {
+    if (entry_dyn_epp_ && (!entry_dyn_epp_->focused() && entry_dyn_epp_->text() != state_->dynamic_epp_draft)) {
         entry_dyn_epp_->set_text(state_->dynamic_epp_draft, false);
     }
 
     // SMU
     bool smu_avail = state_->tuning["smu"]["available"].as_bool();
-    pill_smu_->set_pill(smu_avail ? (state_->smu_live.enabled ? "Applied (Boot)" : "Write-Only") : "Unavailable",
-                        smu_avail ? PillKind::Good : PillKind::Warn);
+    const bool rapl = state_->cpu_power.rapl;
+    cpu_power_label_->set_text(i18n_->t(rapl ? "CPU Power" : "AMD SMU Power"));
+    pill_smu_->set_pill(rapl ? "RAPL" : smu_avail ?
+                        (state_->smu_live.enabled ? "Applied (Boot)" : "Write-Only") : "Unavailable",
+                        rapl || smu_avail ? PillKind::Good : PillKind::Warn);
+    sw_smu_en_->set_visible(!rapl);
     sw_smu_en_->set_enabled(smu_avail);
     sw_smu_en_->set_active(state_->smu_draft.enabled, false);
-    bool smu_on = smu_avail && state_->smu_draft.enabled;
+    const bool smu_on = smu_avail && state_->smu_draft.enabled;
+    static constexpr const char* native[] = {"PL1 · Sustained", "PL2 · Short", "PL Peak · PL4"};
+    static constexpr const char* amd[] = {"PL1 · STAPM", "PL2 · Slow PPT", "PL Peak · Fast PPT"};
+    for (size_t i = 0; i < cpu_power_sliders_.size(); ++i) {
+        const auto& limit = state_->cpu_power.limits[i];
+        auto* slider = cpu_power_sliders_[i];
+        slider->set_title(i18n_->t(rapl ? native[i] : amd[i]));
+        slider->set_enabled(!state_->tuning_busy && (rapl ? limit.index >= 0 : smu_on)
+                            && limit.min_mw < limit.max_mw);
+        if (slider->is_dragging()) continue;
+        slider->set_range(limit.min_mw / 1000.0, limit.max_mw / 1000.0, 0.1);
+        if (limit.draft) {
+            slider->set_value(*limit.draft / 1000.0, false);
+            std::snprintf(buf, sizeof(buf), "%.1f W", *limit.draft / 1000.0);
+            slider->set_value_text(buf);
+        } else {
+            slider->set_unset();
+        }
+    }
     auto sync_smu_sl = [&](CapsuleSlider* sl, int val, const char* fmt) {
-        sl->set_enabled(smu_on);
+        sl->set_visible(!rapl);
+        sl->set_enabled(smu_on && !rapl);
         if (!sl->is_dragging()) {
             sl->set_value(val, false);
             std::snprintf(buf, sizeof(buf), fmt, val);
             sl->set_value_text(buf);
         }
     };
-    sync_smu_sl(slider_smu_fast_,   state_->smu_draft.fast_w,     "%d W");
-    sync_smu_sl(slider_smu_slow_,   state_->smu_draft.slow_w,     "%d W");
     sync_smu_sl(slider_smu_stime_,  state_->smu_draft.stapm_time, "%d s");
     sync_smu_sl(slider_smu_sltime_, state_->smu_draft.slow_time,  "%d s");
     sync_smu_sl(slider_smu_tctl_,   state_->smu_draft.tctl_temp,  "%d °C");

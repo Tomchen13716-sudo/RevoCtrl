@@ -110,12 +110,14 @@ private:
     ChipGroup seg_gov_;
     ChipGroup seg_epp_;
     ChipGroup seg_amd_pstate_;
+    Box* row_amd_pstate_ = nullptr;
+    Box* row_dyn_epp_ = nullptr;
     TextInput* entry_dyn_epp_ = nullptr;
 
     Pill* pill_smu_ = nullptr;
     SwitchToggle* sw_smu_en_ = nullptr;
-    CapsuleSlider* slider_smu_fast_ = nullptr;
-    CapsuleSlider* slider_smu_slow_ = nullptr;
+    Label* cpu_power_label_ = nullptr;
+    std::array<CapsuleSlider*, 3> cpu_power_sliders_{};
     CapsuleSlider* slider_smu_stime_ = nullptr;
     CapsuleSlider* slider_smu_sltime_ = nullptr;
     CapsuleSlider* slider_smu_tctl_ = nullptr;

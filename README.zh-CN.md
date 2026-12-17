@@ -36,22 +36,31 @@
 - **显卡**：NVIDIA GeForce RTX 5090 Laptop GPU
 - **验证环境**：Ubuntu 24.04 / 26.04 LTS（`x86_64`）、KDE Plasma、`tuxedo_io`（`0.3.9`）、`ryzen_smu`（`0.1.7`）、NVIDIA 专有驱动
 
-### 跨模具与非 AMD 平台兼容性说明
+### 跨硬件平台兼容性说明（显卡 / CPU / 主板品牌）
 
-#### 1. 非机械革命模具（其他品牌/模具）
+#### 0. 显卡代际（NVIDIA RTX 30 / 40 / 50 系）
+- **已适配 30 系（Ampere）、40 系（Ada）、50 系（Blackwell）**：功耗墙上限、SM/显存锁频与监控均走 NVIDIA 官方 `nvidia-smi` / NVML 接口，不依赖某一代的型号白名单。
+- **字段兼容**：自动探测 `enforced.power.limit` 与旧驱动的 `power.limit` 字段，两者任一可用即可读取功耗配置与约束；监控路径同样兼容两套字段。
+- **受限时的回退**：若驱动/OEM 拒绝直接写功耗墙（移动端常见），界面回退为 SM 频率调节守护进程来逼近目标功耗；驱动未暴露或 GPU 不支持的项目按不可用显示，不会误报成功。
+- **前提**：需要 NVIDIA 专有驱动与 `nvidia-smi`（驱动本身属系统内核级前置，不随包分发）。
+
+#### 1. CPU 品牌（Intel / AMD）
+- **通用调校（两家均支持）**：CPU 频率 / 调速器（governor）/ EPP / Boost、标准内核 `powercap` RAPL 功耗限制（`/sys/class/powercap`）。Boost 自动探测 Intel `intel_pstate/no_turbo`（反向语义）与 AMD/通用 `cpufreq/boost`；`amd_pstate` 专属的 status / 动态 EPP 节点不存在时界面隐藏对应行，不会显示无效控件。
+- **AMD 专属调校**：SMU 与功耗高级调校（以及 `src/pbo.rs` 中的 PBO / Curve Optimizer）依赖 `ryzen_smu` 内核驱动（`/sys/kernel/ryzen_smu_drv`）或 `ryzenadj` / `ryzenadj-ng` 工具；驱动就绪时启用，缺失时按不可用显示。
+
+#### 2. 主板/模具品牌（EC 与风扇）
+- **同方/Uniwill EC 能力查询**：识别 MECHREVO、Tongfang、Uniwill、XMG、SCHENKER、ELUKTRONICS、TUXEDO、HASEE、MACHENIKE 等品牌；其他品牌若暴露 `/proc/acpi/call`（ACPI 方法），同样启用 Uniwill EC 能力探测，不会因品牌名不在列表而被一刀切关闭。
+- **其他品牌/模具**：灯控 `src/lighting.rs` 依赖 ITE 8291/8233 USB HID（`048d:600b` / `048d:7001`）及特定 `report_descriptor`，仅同款 ITE 控制器可用；风扇按 `/dev/tuxedo_io` → 标准 `hwmon` PWM → `ec_sys`（需在 `/etc/revo-ctrl/fan-ec` 提供机型 EC 配置）三级回退。
 - **灯光控制（不兼容）**：`src/lighting.rs` 硬编码匹配了 ITE 8291/8233 的 USB HID 设备（`048d:600b` / `048d:7001`）及特定的 `report_descriptor`，仅支持搭载同款 ITE 控制器的机械革命 / 同方（Tongfang）/ Uniwill 模具，其他模具无法识别。
 - **风扇控制（部分兼容）**：`src/fan.rs` 按以下优先级自动回退：
   1. `/dev/tuxedo_io`（Uniwill / 机械革命专用，见 `src/tuxedo.rs`）；
   2. **标准内核 `hwmon` PWM 节点（`/sys/class/hwmon`）**：只要目标笔记本的内核驱动暴露了标准 `hwmon` PWM 接口即可通用控制；
   3. **`ec_sys` debugfs（`/sys/kernel/debug/ec/ec0/io`，见 `src/fan_ec.rs`）**：需在 `/etc/revo-ctrl/fan-ec` 手动提供对应机型的 EC 寄存器配置。
 
-#### 2. 非 AMD CPU（如 Intel 平台）
-- **通用调校（兼容）**：`src/tuning.rs` 中的 CPU 频率 / 调速器（governor）/ EPP / Boost、标准内核 `powercap` RAPL 功耗限制（`/sys/class/powercap`）以及 NVIDIA GPU 调校均基于通用 Linux 接口，Intel CPU 可正常使用。
-- **AMD 专属调校（不兼容）**：`src/tuning.rs` 中的 SMU 与功耗高级调校（以及 `src/pbo.rs` 中的 PBO / Curve Optimizer）依赖 `ryzen_smu` 内核驱动（`/sys/kernel/ryzen_smu_drv`）或 `ryzenadj` / `ryzenadj-ng` 工具，在非 AMD 平台上会检测为不可用。
-
 ### 未测试环境与版本声明
-- **Fedora / RHEL / Rocky（`dnf`）**、**Arch / Manjaro（`pacman`）**、**openSUSE（`zypper`）** 以及较旧的 **`glibc < 2.39` 发行版**（如 Ubuntu 22.04、Debian 12、Rocky 9）的安装脚本均按对应发行版标准包规范编写，**但尚未在实机裸机环境中逐一验证**。
-- **原生 GNOME、XFCE、Cinnamon、纯 X11 会话、Intel 平台笔记本及其他非同方/Uniwill EC 模具机型**尚未经过完整测试；部分控制项可能因硬件/内核接口差异显示为只读或不可用。
+- **Fedora / RHEL / Rocky（`dnf`）**、**Arch / Manjaro（`pacman`）**、**openSUSE（`zypper`）** 的安装脚本按对应发行版标准包规范编写，发布包已内置运行库；**但尚未在实机裸机环境中逐发行版验证**。
+- **显卡/CPU 代际适配为代码级兼容**：RTX 30/40/50 系、Intel 与 AMD 平台的字段探测与回退已按接口规范实现并通过单元测试，但目前仅在 9955HX3D + RTX 5090 实机上完整验证；30/40 系显卡、Intel 平台及其他主板品牌仍需社区实机测试，部分控制项可能因驱动或 EC 差异显示为只读或不可用。
+- **原生 GNOME、XFCE、Cinnamon、纯 X11 会话**尚未经过完整测试。
 - 欢迎社区提交实机测试反馈、Issue 与兼容性 PR。
 
 ---
@@ -60,7 +69,7 @@
 
 开箱即用的发布包位于 [`releases/`](releases/) 目录（可使用 `cd releases && sha256sum -c SHA256SUMS.txt` 校验文件完整性）：
 
-### 方式一：Debian / Ubuntu / Linux Mint / Pop!_OS（`.deb`，需 `glibc >= 2.39`）
+### 方式一：Debian / Ubuntu / Linux Mint / Pop!_OS（`.deb`，自带运行库）
 
 在软件中心双击 `revo-ctrl_<version>_amd64.deb`，或在终端执行：
 
@@ -68,11 +77,11 @@
 sudo apt install ./releases/revo-ctrl_*_amd64.deb
 ```
 
-> 请使用 `sudo apt install ./文件.deb`（不要仅使用 `dpkg -i`），以便自动补齐运行依赖库。随时可通过 `sudo apt remove revo-ctrl` 完整卸载。
+> 包内已包含 glibc 加载器、全部共享库与后备字体，无需安装任何运行库；仅使用系统自带的 `pkexec`/polkit 做按需提权（桌面发行版默认已有）。随时可通过 `sudo apt remove revo-ctrl` 完整卸载。
 
 ### 方式二：全主流发行版一键自解压安装包（`.run`）
 
-支持 **Ubuntu/Debian（`apt`）**、**Fedora/RHEL/Rocky（`dnf`）**、**Arch/Manjaro（`pacman`）**、**openSUSE（`zypper`）**，并在旧系统（`glibc < 2.39`）上自动回退至源码编译安装：
+内置 glibc 加载器、全部共享库与后备字体，支持 **Ubuntu/Debian**、**Fedora/RHEL/Rocky**、**Arch/Manjaro**、**openSUSE** 等 x86_64 发行版；仅在系统缺少 `pkexec`/polkit 时调用对应包管理器补齐：
 
 ```bash
 chmod +x releases/revo-ctrl-*-linux-x86_64.run
@@ -95,8 +104,9 @@ cd revo-ctrl-*-linux-x86_64-setup
 - 完整卸载：`sudo /usr/local/libexec/revo-ctrl/uninstall.sh`
 
 ### 环境要求与限制说明
-- **架构与预编译兼容范围**：仅支持 `x86_64` Linux（不支持 ARM64）。预编译二进制要求 `glibc >= 2.39` 与 `libstdc++ >= 13`。
-- **安装期需要联网（非离线包）**：安装缺失运行库需要联网访问系统源；旧系统（`glibc < 2.39`）自动回退源码编译时，还需联网安装开发包、访问 `sh.rustup.rs`（若未安装 Rust `>= 1.82`）与 `crates.io`（未内嵌离线 crate）。
+- **架构与离线运行**：仅支持 `x86_64` Linux（不支持 ARM64）。发布包自带 `lib/ld-linux-x86-64.so.2`、55 个共享库闭包及 DejaVu/WQY 字体，正常使用与安装**无需联网**、也无需安装系统运行库。
+- **仍属系统级前置的项**：`pkexec`/polkit（常规桌面发行版默认已装；缺失时安装脚本会尝试通过系统包管理器补齐）；GPU 控制需要 NVIDIA 专有驱动，AMD PBO/SMU 需要 `ryzen_smu` 内核模块（内核驱动无法随包分发）。
+- **体积**：比非捆绑版大约多 20 MB（glibc 与 Mesa/GTK/D-Bus 等完整闭包）。
 - **系统托盘可见性**：KDE Plasma、XFCE、Cinnamon 原生显示托盘图标；原生 GNOME 需安装 AppIndicator 扩展才能看到系统托盘（不影响从应用菜单或终端打开主界面）。
 
 ---
@@ -172,6 +182,7 @@ CPU/GPU 调优、AMD PBO/SMU、风扇守护进程及进程优先级调整需要�
 - 开关 **CPU Boost（睿频）** 与 **电池模式限制睿频（Bat Turbo）**（拔电自动限频省电，插电自动恢复）。
 - 精细调节 **最小/最大 CPU 频率**、**调度策略（Governor）** 与 **能效偏好（EPP）**。
 - 展开 **CPU Scope, `amd_pstate` & SMU Limits** 可切换单 Policy/全核作用域、`amd_pstate` 模式及 STAPM/Fast/Slow/Tctl 温度墙限制。
+- 在 **Power & CPU** 的折叠区拖动 **PL1 / PL2 / PL Peak**，再点 **应用**。原生 RAPL 按 CPU 封装（package-0）的长期、短期和峰值约束匹配，缺失项置灰。AMD 机型请先打开 **AMD SMU 功耗墙**，三项分别调节 STAPM、Slow PPT 和 Fast PPT，名称表示相近用途，并非 Intel 寄存器。只写接口显示上次确认的设置，未知值显示 “—”。开关只解锁编辑，关闭不会恢复固件默认值。
 
 ### 4. AMD PBO 与 Curve Optimizer 降压超频（AMD PBO & CO）
 <p align="center">

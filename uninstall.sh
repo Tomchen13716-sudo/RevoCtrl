@@ -10,12 +10,18 @@ as_root() {
 }
 
 echo "Stopping running RevoCtrl instances..."
-pkill -x revo-ctrl-ui 2>/dev/null || true
+# Bundled builds run through our glibc loader, so comm/exe is ld-linux rather
+# than revo-ctrl-*; match the program path in /proc/<pid>/cmdline instead.
 for p in /proc/[0-9]*; do
-    [ -r "$p/exe" ] || continue
-    case "$(readlink "$p/exe" 2>/dev/null)" in
-        */revo-ctrl-daemon) kill "${p##*/}" 2>/dev/null || true ;;
-    esac
+    [ -r "$p/cmdline" ] || continue
+    while IFS= read -r -d '' tok; do
+        case "$tok" in
+            */revo-ctrl-daemon|*/revo-ctrl-ui)
+                kill "${p##*/}" 2>/dev/null || true
+                break
+                ;;
+        esac
+    done < "$p/cmdline" 2>/dev/null
 done
 
 echo "Removing RevoCtrl system files and authorization rules..."

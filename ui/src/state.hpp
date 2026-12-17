@@ -1,5 +1,6 @@
 #pragma once
 #include "json.hpp"
+#include "cpu_power.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -38,9 +39,12 @@ struct PolicyState {
 };
 
 struct SmuDraft {
+    bool operator==(const SmuDraft&) const = default;
     bool enabled = false;
-    int fast_w = 120;
-    int slow_w = 100;
+    bool settings_changed(const SmuDraft& live) const {
+        return enabled && (stapm_time != live.stapm_time || slow_time != live.slow_time ||
+                           tctl_temp != live.tctl_temp);
+    }
     int stapm_time = 10;
     int slow_time = 10;
     int tctl_temp = 90;
@@ -138,9 +142,12 @@ struct AppState {
     std::vector<PolicyState> cpu_draft;
     std::string amd_status_live = "active";
     std::string amd_status_draft = "active";
+    bool amd_pstate_available = false;
+    bool dynamic_epp_available = false;
     std::string dynamic_epp_live;
     std::string dynamic_epp_draft;
 
+    CpuPower cpu_power;
     SmuDraft smu_live;
     SmuDraft smu_draft;
 
@@ -303,7 +310,11 @@ struct AppState {
     }
 
     void sync_tuning_from_live(bool reset_draft) {
+        const bool reset = reset_draft || !dirty_tuning_initialized;
+        const auto previous = std::move(cpu_live);
         cpu_live.clear();
+        const bool follow_status = reset || amd_status_draft == amd_status_live;
+        const bool follow_epp = reset || dynamic_epp_draft == dynamic_epp_live;
         for (const auto& p : tuning["cpu"]["policies"].as_arr()) {
             PolicyState ps;
             ps.id = p["id"].as_str();
@@ -320,12 +331,37 @@ struct AppState {
             ps.boost = p["boost"].as_bool(true);
             cpu_live.push_back(std::move(ps));
         }
+        amd_pstate_available = tuning["amdPstate"].is_str();
+        dynamic_epp_available = tuning["amdDynamicEpp"].is_str();
         amd_status_live = tuning["amdPstate"].as_str("active");
         dynamic_epp_live = tuning["amdDynamicEpp"].as_str();
 
+        if (follow_status) amd_status_draft = amd_status_live;
+        if (follow_epp) dynamic_epp_draft = dynamic_epp_live;
+
+        // Rebuild in hardware order, carrying only edits for the same policy.
+        auto drafts = cpu_live;
+        if (!reset) {
+            for (size_t i = 0; i < std::min(previous.size(), cpu_draft.size()); ++i) {
+                const auto& old = previous[i];
+                const auto& edit = cpu_draft[i];
+                auto next = std::find_if(drafts.begin(), drafts.end(),
+                    [&](const auto& policy) { return policy.id == old.id; });
+                if (next == drafts.end() || edit.id != old.id) continue;
+                if (edit.governor != old.governor) next->governor = edit.governor;
+                if (edit.epp != old.epp) next->epp = edit.epp;
+                if (edit.min_mhz != old.min_mhz) next->min_mhz = edit.min_mhz;
+                if (edit.max_mhz != old.max_mhz) next->max_mhz = edit.max_mhz;
+                if (edit.boost != old.boost) next->boost = edit.boost;
+            }
+        }
+        cpu_draft = std::move(drafts);
+
         const GpuDraft prev_gpu_live = gpu_live;
         const auto& gpus = tuning["gpu"]["gpus"].as_arr();
-        if (!gpus.empty()) {
+        if (gpus.empty()) {
+            gpu_live = GpuDraft{};
+        } else {
             const auto& g = gpus[0];
             if (g["supported_mem_clocks"].is_arr() && !g["supported_mem_clocks"].as_arr().empty()) {
                 gpu_caps.clear();
@@ -360,50 +396,32 @@ struct AppState {
             gpu_live.software_cap_w = g["software_cap_w"].opt_num();
         }
 
-        if (!smu_last.is_null() && smu_last.is_obj() && !smu_last.as_obj().empty()) {
+        const auto previous_smu = smu_live;
+        if (tuning.as_obj().count("smu_last")) smu_last = tuning["smu_last"];
+        smu_live = SmuDraft{};
+        cpu_power.sync(tuning, smu_last, reset);
+        if (smu_last.is_obj() && !smu_last.as_obj().empty()) {
             smu_live.enabled = true;
-            smu_live.fast_w = static_cast<int>(std::round(smu_last["fastLimitMw"].as_num(120000) / 1000.0));
-            smu_live.slow_w = static_cast<int>(std::round(smu_last["slowLimitMw"].as_num(100000) / 1000.0));
             smu_live.stapm_time = static_cast<int>(smu_last["stapmTime"].as_int(10));
             smu_live.slow_time = static_cast<int>(smu_last["slowTime"].as_int(10));
             smu_live.tctl_temp = static_cast<int>(smu_last["tctlTemp"].as_int(90));
         }
 
-        if (reset_draft || !dirty_tuning_initialized) {
-            cpu_draft = cpu_live;
-            amd_status_draft = amd_status_live;
-            dynamic_epp_draft = dynamic_epp_live;
-            smu_draft = smu_live;
-            gpu_draft = gpu_live;
-            dirty_tuning_initialized = true;
-        } else {
-            gpu_draft.available = gpu_live.available;
-            gpu_draft.index = gpu_live.index;
-            if (!gpu_live.name.empty()) gpu_draft.name = gpu_live.name;
-            if (gpu_draft.power_w == prev_gpu_live.power_w) gpu_draft.power_w = gpu_live.power_w;
-            if (gpu_draft.persistence == prev_gpu_live.persistence) gpu_draft.persistence = gpu_live.persistence;
-            if (gpu_draft.lock_core == prev_gpu_live.lock_core &&
-                gpu_draft.lock_min_mhz == prev_gpu_live.lock_min_mhz &&
-                gpu_draft.lock_max_mhz == prev_gpu_live.lock_max_mhz) {
-                gpu_draft.lock_core = gpu_live.lock_core;
-                gpu_draft.lock_min_mhz = gpu_live.lock_min_mhz;
-                gpu_draft.lock_max_mhz = gpu_live.lock_max_mhz;
-            }
-            if (gpu_draft.mem_lock_mhz == prev_gpu_live.mem_lock_mhz) gpu_draft.mem_lock_mhz = gpu_live.mem_lock_mhz;
-            gpu_draft.power_min_w = gpu_live.power_min_w;
-            gpu_draft.power_max_w = gpu_live.power_max_w;
-            gpu_draft.sm_max_mhz = gpu_live.sm_max_mhz;
-            gpu_draft.temp_c = gpu_live.temp_c;
-            gpu_draft.util = gpu_live.util;
-            gpu_draft.mem_used_mib = gpu_live.mem_used_mib;
-            gpu_draft.mem_total_mib = gpu_live.mem_total_mib;
-            gpu_draft.sm_clock_mhz = gpu_live.sm_clock_mhz;
-            gpu_draft.mem_clock_mhz = gpu_live.mem_clock_mhz;
-            gpu_draft.power_draw_w = gpu_live.power_draw_w;
-            gpu_draft.enforced_power_limit_w = gpu_live.enforced_power_limit_w;
-            gpu_draft.software_cap_w = gpu_live.software_cap_w;
-            gpu_draft.supported_mem = gpu_caps;
+        if (reset || smu_draft == previous_smu) smu_draft = smu_live;
+        dirty_tuning_initialized = true;
+        auto edit = gpu_draft;
+        gpu_draft = gpu_live;
+        if (reset || !prev_gpu_live.available || prev_gpu_live.index != gpu_live.index) return;
+        if (edit.power_w != prev_gpu_live.power_w) gpu_draft.power_w = edit.power_w;
+        if (edit.persistence != prev_gpu_live.persistence) gpu_draft.persistence = edit.persistence;
+        if (edit.lock_core != prev_gpu_live.lock_core ||
+            edit.lock_min_mhz != prev_gpu_live.lock_min_mhz ||
+            edit.lock_max_mhz != prev_gpu_live.lock_max_mhz) {
+            gpu_draft.lock_core = edit.lock_core;
+            gpu_draft.lock_min_mhz = edit.lock_min_mhz;
+            gpu_draft.lock_max_mhz = edit.lock_max_mhz;
         }
+        if (edit.mem_lock_mhz != prev_gpu_live.mem_lock_mhz) gpu_draft.mem_lock_mhz = edit.mem_lock_mhz;
     }
 
     std::vector<std::string> pending_tuning_diffs() const {
@@ -421,15 +439,13 @@ struct AppState {
         if (epp_chg) diffs.push_back("CPU EPP");
         if (freq_chg) diffs.push_back("CPU Freq");
         if (boost_chg) diffs.push_back("CPU Boost");
-        if (amd_status_live != amd_status_draft) diffs.push_back("amd_pstate");
-        if (dynamic_epp_live != dynamic_epp_draft && !dynamic_epp_draft.empty()) diffs.push_back("dynamic_epp");
-        if (smu_draft.enabled && (
-            !smu_live.enabled ||
-            smu_draft.fast_w != smu_live.fast_w ||
-            smu_draft.slow_w != smu_live.slow_w ||
-            smu_draft.stapm_time != smu_live.stapm_time ||
-            smu_draft.slow_time != smu_live.slow_time ||
-            smu_draft.tctl_temp != smu_live.tctl_temp)) {
+        if (amd_pstate_available && amd_status_live != amd_status_draft) diffs.push_back("amd_pstate");
+        if (dynamic_epp_available && dynamic_epp_live != dynamic_epp_draft && !dynamic_epp_draft.empty()) diffs.push_back("dynamic_epp");
+        if ((cpu_power.rapl || smu_draft.enabled) &&
+            std::any_of(cpu_power.limits.begin(), cpu_power.limits.end(),
+                        [](const auto& limit) { return limit.changed(); }))
+            diffs.push_back("CPU Power");
+        if (!cpu_power.rapl && smu_draft.settings_changed(smu_live)) {
             diffs.push_back("AMD SMU");
         }
         if (gpu_draft.available) {
@@ -442,6 +458,20 @@ struct AppState {
             if (gpu_draft.mem_lock_mhz != gpu_live.mem_lock_mhz) diffs.push_back("GPU Mem Clock");
         }
         return diffs;
+    }
+
+    // A saved software target is not proof the driver still permits it.
+    // Keep retry explicit so unrelated CPU edits never reapply GPU power.
+    bool can_retry_gpu_power() const {
+        return dirty_tuning_initialized && gpu_live.available && gpu_live.software_cap_w &&
+               gpu_live.enforced_power_limit_w && gpu_live.power_w == gpu_draft.power_w &&
+               *gpu_live.enforced_power_limit_w + 0.5 < *gpu_live.software_cap_w;
+    }
+
+    Json gpu_power_retry_config() const {
+        return Json(JsonObject{{"gpu", Json(JsonObject{
+            {"index", gpu_live.index}, {"powerLimitW", gpu_live.power_w}
+        })}});
     }
 
     bool has_pending_gpu_diffs() const {
@@ -461,33 +491,29 @@ struct AppState {
         for (size_t i = 0; i < n; ++i) {
             const auto& d = cpu_draft[i];
             const auto& l = cpu_live[i];
-            if (only_changed && d.governor == l.governor && d.epp == l.epp && d.min_mhz == l.min_mhz && d.max_mhz == l.max_mhz && d.boost == l.boost) {
-                continue;
-            }
             Json p = Json::object();
             p["id"] = d.id;
-            if (!d.governor.empty()) p["governor"] = d.governor;
-            p["minFreqKhz"] = static_cast<int64_t>(d.min_mhz) * 1000;
-            p["maxFreqKhz"] = static_cast<int64_t>(d.max_mhz) * 1000;
-            if (!d.epp.empty()) p["epp"] = d.epp;
-            p["boost"] = d.boost;
-            policies.mut_arr().push_back(std::move(p));
+            if (!d.governor.empty() && (!only_changed || d.governor != l.governor)) p["governor"] = d.governor;
+            if (!only_changed || d.min_mhz != l.min_mhz) p["minFreqKhz"] = static_cast<int64_t>(d.min_mhz) * 1000;
+            if (!only_changed || d.max_mhz != l.max_mhz) p["maxFreqKhz"] = static_cast<int64_t>(d.max_mhz) * 1000;
+            if (!d.epp.empty() && (!only_changed || d.epp != l.epp)) p["epp"] = d.epp;
+            if (!only_changed || d.boost != l.boost) p["boost"] = d.boost;
+            if (p.as_obj().size() > 1) policies.mut_arr().push_back(std::move(p));
         }
         Json cpu = Json::object();
         cpu["policies"] = std::move(policies);
-        if (!only_changed || amd_status_draft != amd_status_live) cpu["amdStatus"] = amd_status_draft;
-        if (!dynamic_epp_draft.empty() && (!only_changed || dynamic_epp_draft != dynamic_epp_live)) cpu["dynamicEpp"] = dynamic_epp_draft;
+        if (amd_pstate_available && (!only_changed || amd_status_draft != amd_status_live)) cpu["amdStatus"] = amd_status_draft;
+        if (dynamic_epp_available && !dynamic_epp_draft.empty() && (!only_changed || dynamic_epp_draft != dynamic_epp_live)) cpu["dynamicEpp"] = dynamic_epp_draft;
         cfg["cpu"] = std::move(cpu);
-        cfg["power"] = Json(JsonObject{{"domains", Json::array()}});
-
         Json smu = Json::object();
-        if (smu_draft.enabled) {
-            smu["fastLimitMw"] = static_cast<int64_t>(smu_draft.fast_w) * 1000;
-            smu["slowLimitMw"] = static_cast<int64_t>(smu_draft.slow_w) * 1000;
-            smu["stapmLimitMw"] = static_cast<int64_t>(smu_draft.fast_w) * 1000;
-            smu["stapmTime"] = smu_draft.stapm_time;
-            smu["slowTime"] = smu_draft.slow_time;
-            smu["tctlTemp"] = smu_draft.tctl_temp;
+        cfg["power"] = cpu_power.config(only_changed, smu_draft.enabled, smu);
+        if (!cpu_power.rapl && smu_draft.enabled) {
+            if ((!only_changed && smu_last["stapmTime"].is_num()) || smu_draft.stapm_time != smu_live.stapm_time)
+                smu["stapmTime"] = smu_draft.stapm_time;
+            if ((!only_changed && smu_last["slowTime"].is_num()) || smu_draft.slow_time != smu_live.slow_time)
+                smu["slowTime"] = smu_draft.slow_time;
+            if ((!only_changed && smu_last["tctlTemp"].is_num()) || smu_draft.tctl_temp != smu_live.tctl_temp)
+                smu["tctlTemp"] = smu_draft.tctl_temp;
         }
         cfg["smu"] = std::move(smu);
 

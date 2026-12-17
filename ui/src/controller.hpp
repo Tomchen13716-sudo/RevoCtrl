@@ -18,6 +18,7 @@ struct AppActions {
     std::function<void(bool enabled)> set_turbo_on_battery;
 
     std::function<void(bool only_changed)> apply_tuning;
+    std::function<void()> retry_gpu_power;
     std::function<void()> discard_tuning;
     std::function<void()> refresh_tuning;
     std::function<void()> ensure_tuning;

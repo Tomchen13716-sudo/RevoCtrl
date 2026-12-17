@@ -64,7 +64,8 @@ fn policy_status(dir: &Path) -> Option<Value> {
         "cur_freq_khz": number("scaling_cur_freq"),
         "epp": read("energy_performance_preference"),
         "available_epps": epps,
-        "boost": read("boost").map(|value| value.trim() == "1"),
+        "boost": crate::turbo::global_boost(Path::new(SYSFS))
+            .or_else(|| read("boost").map(|value| value.trim() != "0")),
         "scaling_available_frequencies": frequencies,
     }))
 }
@@ -77,41 +78,7 @@ fn amd_dynamic_epp() -> Option<String> {
     linux::text(sys(AMD_PSTATE_DIR).join("dynamic_epp"))
 }
 
-fn powercap_status() -> Value {
-    let root = sys(POWERCAP_DIR);
-    let mut domains = Vec::new();
-    for dir in linux::entries(&root) {
-        if !dir.is_dir() || !linux::name(&dir).contains("rapl") {
-            continue;
-        }
-        let read = |node: &str| linux::text(dir.join(node));
-        let number = |node: &str| read(node).and_then(|value| value.parse::<u64>().ok());
-        let mut constraints = Vec::new();
-        for index in 0..4_u32 {
-            let limit = dir.join(format!("constraint_{index}_power_limit_uj"));
-            if !limit.is_file() {
-                continue;
-            }
-            constraints.push(json!({
-                "index": index,
-                "current_uj": number(&format!("constraint_{index}_power_limit_uj")),
-                "max_window_us": number(&format!("constraint_{index}_max_window_us")),
-                "default_limit_uj": number(&format!("constraint_{index}_default_power_limit_uj")),
-            }));
-        }
-        if constraints.is_empty() {
-            continue;
-        }
-        domains.push(json!({
-            "id": linux::name(&dir),
-            "label": read("name").unwrap_or_default(),
-            "enabled": read("enabled").map(|value| value.trim() == "1").unwrap_or(false),
-            "max_energy_range_uj": number("max_energy_range_uj"),
-            "constraints": constraints,
-        }));
-    }
-    json!({ "available": !domains.is_empty(), "domains": domains })
-}
+mod powercap;
 
 fn nvidia(args: &[&str]) -> Result<String, String> {
     let bin = linux::find_bin("nvidia-smi", &["/usr/bin", "/usr/local/bin", "/bin"], true)
@@ -133,55 +100,96 @@ fn run_tool(program: &str, args: &[&str]) -> Result<String, String> {
     run_tool_timeout(program, args, "5s")
 }
 
-const GPU_FIELDS: &str = "index,name,persistence_mode,temperature.gpu,utilization.gpu,memory.total,memory.used,\
-     power.draw,power.limit,enforced.power.limit,power.min_limit,power.max_limit,power.default_limit,\
-     clocks.current.sm,clocks.max.sm,clocks.current.memory,clocks.max.mem";
+const GPU_FIELDS_MODERN: &str = "index,name,persistence_mode,temperature.gpu,utilization.gpu,memory.total,memory.used,power.draw,power.limit,enforced.power.limit,power.min_limit,power.max_limit,power.default_limit,clocks.current.sm,clocks.max.sm,clocks.current.memory,clocks.max.mem";
+const GPU_FIELDS_COMPAT: &str = "index,name,persistence_mode,temperature.gpu,utilization.gpu,memory.total,memory.used,power.draw,power.limit,power.min_limit,power.max_limit,clocks.current.sm,clocks.max.sm,clocks.current.memory,clocks.max.mem";
 
-fn gpu_row(line: &str) -> Option<Value> {
+/// Classify GeForce RTX generations we tune (30 = Ampere, 40 = Ada, 50 = Blackwell).
+/// Unknown/older cards keep working through the same NVML/sysfs paths.
+fn gpu_series(name: &str) -> (&'static str, &'static str) {
+    let upper = name.to_ascii_uppercase();
+    if upper.contains("RTX 50") {
+        ("RTX 50", "Blackwell")
+    } else if upper.contains("RTX 40") {
+        ("RTX 40", "Ada Lovelace")
+    } else if upper.contains("RTX 30") {
+        ("RTX 30", "Ampere")
+    } else if upper.contains("RTX 20") {
+        ("RTX 20", "Turing")
+    } else if upper.contains("GTX") {
+        ("GTX", "Pascal or newer")
+    } else {
+        ("unknown", "unknown")
+    }
+}
+
+fn gpu_row(line: &str, fields: &str) -> Option<Value> {
+    let fields: Vec<&str> = fields.split(',').collect();
     let cells: Vec<&str> = line.split(',').map(str::trim).collect();
-    if cells.len() < 17 {
+    if cells.len() < fields.len() {
         return None;
     }
-    let number = |index: usize| -> Value {
-        cells[index]
-            .parse::<f64>()
-            .ok()
+    let column = |name: &str| -> Option<&str> {
+        fields.iter().position(|field| *field == name).and_then(|index| cells.get(index)).copied()
+    };
+    let number = |name: &str| -> Value {
+        column(name)
+            .and_then(|value| value.parse::<f64>().ok())
             .filter(|value| value.is_finite())
             .map(Value::from)
             .unwrap_or(Value::Null)
     };
-    let text = |index: usize| -> Value {
-        if cells[index].is_empty() || cells[index].starts_with('[') {
-            Value::Null
-        } else {
-            json!(cells[index])
-        }
+    let text = |name: &str| -> Value {
+        column(name)
+            .filter(|value| !value.is_empty() && !value.starts_with('['))
+            .map(|value| json!(value))
+            .unwrap_or(Value::Null)
     };
-    Some(json!({
-        "index": number(0),
-        "name": text(1),
-        "persistence": text(2),
-        "power_draw_w": number(7),
-        "power_limit_w": number(8),
-        "enforced_power_limit_w": number(9),
-        "power_min_w": number(10),
-        "power_max_w": number(11),
-        "power_default_w": number(12),
-        "sm_clock_mhz": number(13),
-        "sm_max_mhz": number(14),
+    let name = column("name").unwrap_or("").to_owned();
+    let (series, architecture) = gpu_series(&name);
+    let mut row = json!({
+        "index": number("index"),
+        "name": name,
+        "series": series,
+        "architecture": architecture,
+        "persistence": text("persistence_mode"),
+        "power_draw_w": number("power.draw"),
+        "power_limit_w": number("power.limit"),
+        "enforced_power_limit_w": number("enforced.power.limit"),
+        "power_min_w": number("power.min_limit"),
+        "power_max_w": number("power.max_limit"),
+        "power_default_w": number("power.default_limit"),
+        "sm_clock_mhz": number("clocks.current.sm"),
+        "sm_max_mhz": number("clocks.max.sm"),
         "sm_min_mhz": null,
-        "mem_clock_mhz": number(15),
-        "mem_max_mhz": number(16),
-        "temperature_c": number(3),
-        "memory_total_mib": number(5),
-        "memory_used_mib": number(6),
-        "utilization": number(4),
+        "mem_clock_mhz": number("clocks.current.memory"),
+        "mem_max_mhz": number("clocks.max.mem"),
+        "temperature_c": number("temperature.gpu"),
+        "memory_total_mib": number("memory.total"),
+        "memory_used_mib": number("memory.used"),
+        "utilization": number("utilization.gpu"),
         "lock_gpu_min_mhz": null,
         "lock_gpu_max_mhz": null,
         "lock_mem_min_mhz": null,
         "lock_mem_max_mhz": null,
         "supported_mem_clocks": [],
-    }))
+    });
+    // Older drivers expose no `enforced.power.limit`; the current limit is the
+    // closest driver-reported ceiling for status/readback.
+    if row["enforced_power_limit_w"].is_null() && !row["power_limit_w"].is_null() {
+        row["enforced_power_limit_w"] = row["power_limit_w"].clone();
+    }
+    Some(row)
+}
+
+fn query_gpu_rows(fields: &str) -> Result<Vec<Value>, String> {
+    let query = format!("--query-gpu={fields}");
+    let rows = nvidia(&[&query, "--format=csv,noheader,nounits"])?;
+    let gpus: Vec<Value> = rows.lines().filter_map(|line| gpu_row(line, fields)).collect();
+    if gpus.is_empty() {
+        Err(format!("Unexpected nvidia-smi GPU output: {rows}"))
+    } else {
+        Ok(gpus)
+    }
 }
 
 fn merge_gpu_runtime_targets(row: &mut Value) {
@@ -189,11 +197,9 @@ fn merge_gpu_runtime_targets(row: &mut Value) {
         row["power_limit_w"] = Value::Null;
         row["software_cap_w"] = Value::Null;
     }
-    if row["power_limit_w"].is_null() {
-        if let Some(target) = gpu_power_target() {
-            row["power_limit_w"] = Value::from(target);
-            row["software_cap_w"] = Value::from(target);
-        }
+    if let Some(target) = gpu_power_target() {
+        row["power_limit_w"] = Value::from(target);
+        row["software_cap_w"] = Value::from(target);
     }
     let gpu_lock = gpu_clock_target();
     row["lock_gpu_min_mhz"] = gpu_lock.map_or(Value::Null, |pair| Value::from(pair.min));
@@ -227,9 +233,12 @@ fn gpu_status() -> Value {
             return cached;
         }
     } else {
-        let query = format!("--query-gpu={}", GPU_FIELDS.replace([' ', '\n'], ""));
-        let rows = nvidia(&[&query, "--format=csv,noheader,nounits"]).unwrap_or_default();
-        let mut gpus: Vec<Value> = rows.lines().filter_map(gpu_row).collect();
+        // `enforced.power.limit` / `power.default_limit` are absent on older
+        // drivers (common on RTX 30 series). Retry with the universal columns
+        // instead of hiding the whole GPU panel when one optional column fails.
+        let mut gpus = query_gpu_rows(GPU_FIELDS_MODERN)
+            .or_else(|_| query_gpu_rows(GPU_FIELDS_COMPAT))
+            .unwrap_or_default();
         if let Some(row) = gpus.first_mut() {
             merge_gpu_runtime_targets(row);
         }
@@ -251,9 +260,13 @@ fn gpu_status() -> Value {
                 (key.trim() == wanted).then(|| value.trim().to_owned())
             })
         };
+        let name = field("Model").unwrap_or_default();
+        let (series, architecture) = gpu_series(&name);
         let mut row = json!({
             "index": field("Device Minor").and_then(|value| value.parse::<u64>().ok()).unwrap_or(0),
-            "name": field("Model").unwrap_or_default(),
+            "name": name,
+            "series": series,
+            "architecture": architecture,
             "persistence": null,
             "power_draw_w": null,
             "power_limit_w": null,
@@ -352,7 +365,7 @@ fn smu_status() -> Value {
     let tool = smu_tool_path();
     let adj = smu_tool();
     json!({
-        "available": driver || adj.is_some(),
+        "available": (driver && is_zen5_mobile() && smu_node("mp1_smu_cmd").is_some() && smu_node("smu_args").is_some()) || adj.is_some(),
         "driver": driver,
         "version": read_node("version"),
         "codename": read_node("codename"),
@@ -431,7 +444,7 @@ pub fn status() -> Value {
         },
         "amdPstate": amd_pstate_mode(),
         "amdDynamicEpp": amd_dynamic_epp(),
-        "power": powercap_status(),
+        "power": powercap::status(&sys(POWERCAP_DIR)),
         "smu": smu_status(),
         "gpu": gpu_status(),
         "fan": crate::fan::status(),
@@ -474,6 +487,8 @@ pub struct PowerDomainRequest {
     pub limit_mw: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub constraint: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constraint_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -556,7 +571,11 @@ fn write_node(path: &Path, value: &str) -> Result<String, String> {
     Ok(linux::text(path).unwrap_or_default())
 }
 
+mod boost;
+pub use boost::BoostBudget;
+
 struct Report {
+    gpu_boost: Option<BoostBudget>,
     items: Vec<Value>,
 }
 
@@ -650,7 +669,9 @@ fn apply_cpu(request: &CpuRequest, report: &mut Report) {
         if let Some(boost) = policy.boost {
             report.record(
                 &format!("cpu/{}/boost", policy.id),
-                write_node(&dir.join("boost"), if boost { "1" } else { "0" }),
+                crate::turbo::set_boost(Path::new(SYSFS), boost).map(|()| {
+                    format!("CPU boost {}", if boost { "enabled" } else { "disabled" })
+                }).map_err(|error| error.to_string()),
             );
         }
     }
@@ -659,43 +680,17 @@ fn apply_cpu(request: &CpuRequest, report: &mut Report) {
         ("dynamic_epp", request.dynamic_epp.as_deref()),
     ] {
         if let Some(mode) = mode.filter(|value| !value.is_empty()) {
+            let path = sys(&format!("{AMD_PSTATE_DIR}/{node}"));
+            // AMD-only knobs are sent by older/cross-platform clients too;
+            // ignore them on Intel or kernels without amd_pstate instead of
+            // failing the whole CPU apply.
+            if !path.exists() {
+                continue;
+            }
             report.record(
                 &format!("amd_pstate/{node}"),
-                write_node(&sys(&format!("{AMD_PSTATE_DIR}/{node}")), mode),
+                write_node(&path, mode),
             );
-        }
-    }
-}
-
-fn apply_power(request: &PowerRequest, report: &mut Report) {
-    for domain in &request.domains {
-        if !valid_sysfs_id(&domain.id) {
-            report.record(&format!("power/{}", domain.id), Err("Invalid domain id".to_owned()));
-            continue;
-        }
-        let dir = sys(&format!("{POWERCAP_DIR}/{}", domain.id));
-        if !dir.is_dir() {
-            report.record(
-                &format!("power/{}", domain.id),
-                Err(format!("{} does not exist", dir.display())),
-            );
-            continue;
-        }
-        if let Some(enabled) = domain.enabled {
-            report.record(
-                &format!("power/{}/enabled", domain.id),
-                write_node(&dir.join("enabled"), if enabled { "1" } else { "0" }),
-            );
-        }
-        if let Some(limit) = domain.limit_mw {
-            let node = format!("constraint_{}_power_limit_uj", domain.constraint.unwrap_or(0));
-            let path = dir.join(&node);
-            let target = format!("power/{}/{}", domain.id, node);
-            if path.is_file() {
-                report.record(&target, write_node(&path, &(limit * 1_000).to_string()));
-            } else {
-                report.record(&target, Err("Platform exposes no powercap limit node".to_owned()));
-            }
         }
     }
 }
@@ -900,7 +895,7 @@ pub fn gpu_mem_clock_target() -> Option<ClockPair> {
     read_clock_target(&gpu_mem_clock_target_path())
 }
 
-/// Watt target of the running software cap, `None` when no governor is active.
+/// Last accepted target, including Dynamic Boost at maximum with no governor.
 pub fn gpu_power_target() -> Option<f64> {
     let file = open_owned_no_follow(&gpu_power_target_path(), false).ok()?;
     let mut buf = String::new();
@@ -980,16 +975,25 @@ struct GpuPowerProfile {
     enforced_w: f64,
 }
 
-fn parse_gpu_power_profile(output: &str) -> Option<GpuPowerProfile> {
-    let mut cells = output.split(',').map(str::trim);
-    let parse = |cell: Option<&str>| {
-        cell.and_then(|value| value.parse::<f64>().ok())
+fn parse_gpu_power_profile(output: &str, fields: &str) -> Option<GpuPowerProfile> {
+    let fields: Vec<&str> = fields.split(',').collect();
+    let cells: Vec<&str> = output.trim().split(',').map(str::trim).collect();
+    if cells.len() < fields.len() {
+        return None;
+    }
+    let get = |name: &str| -> Option<&str> {
+        fields.iter().position(|field| *field == name).and_then(|index| cells.get(index)).copied()
+    };
+    let parse = |name: &str| {
+        get(name)
+            .and_then(|value| value.parse::<f64>().ok())
             .filter(|value| value.is_finite() && *value > 0.0)
     };
-    let min_w = parse(cells.next())?;
-    let max_w = parse(cells.next()).filter(|v| *v > min_w)?;
-    let default_w = parse(cells.next()).unwrap_or(95.0).clamp(min_w, max_w);
-    let enforced_w = parse(cells.next()).unwrap_or(default_w).clamp(min_w, max_w);
+    let min_w = parse("power.min_limit")?;
+    let max_w = parse("power.max_limit").filter(|value| *value > min_w)?;
+    let limit = parse("power.limit");
+    let default_w = parse("power.default_limit").or(limit).unwrap_or(95.0).clamp(min_w, max_w);
+    let enforced_w = parse("enforced.power.limit").or(limit).unwrap_or(default_w);
     Some(GpuPowerProfile {
         min_w,
         max_w,
@@ -999,14 +1003,28 @@ fn parse_gpu_power_profile(output: &str) -> Option<GpuPowerProfile> {
 }
 
 fn try_gpu_power_profile(index: &str) -> Result<GpuPowerProfile, String> {
-    let output = nvidia(&[
-        "-i",
-        index,
-        "--query-gpu=power.min_limit,power.max_limit,power.default_limit,enforced.power.limit",
-        "--format=csv,noheader,nounits",
-    ])?;
-    parse_gpu_power_profile(&output)
-        .ok_or_else(|| format!("Unexpected GPU power profile from nvidia-smi: {output}"))
+    // Newer drivers expose enforced/default power fields; older RTX 30 era
+    // drivers only expose min/max/limit. Probe from richest to simplest.
+    const PROBES: [&str; 4] = [
+        "power.min_limit,power.max_limit,power.default_limit,enforced.power.limit",
+        "power.min_limit,power.max_limit,power.default_limit,power.limit",
+        "power.min_limit,power.max_limit,power.limit",
+        "power.min_limit,power.max_limit",
+    ];
+    let mut last_error = String::from("nvidia-smi GPU power query failed");
+    for fields in PROBES {
+        let query = format!("--query-gpu={fields}");
+        match nvidia(&["-i", index, &query, "--format=csv,noheader,nounits"]) {
+            Ok(output) => {
+                if let Some(profile) = parse_gpu_power_profile(&output, fields) {
+                    return Ok(profile);
+                }
+                last_error = format!("Unexpected GPU power profile from nvidia-smi: {output}");
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 fn gpu_power_profile(index: &str) -> GpuPowerProfile {
@@ -1072,10 +1090,19 @@ fn plan_uniwill_ctgp_db(
     }
 }
 
-fn is_mechrevo_host() -> bool {
-    ["sys_vendor", "board_vendor"].iter().any(|field| {
-        linux::text(Path::new("/sys/class/dmi/id").join(field))
-            .is_some_and(|v| v.to_ascii_uppercase().contains("MECHREVO"))
+/// Uniwill/Tongfang-class barebones are sold under several brands and share
+/// the INOU/NPCF ACPI interface. Probe only known vendors, or any host where
+/// acpi_call is already loaded (capability evidence on unknown brands).
+fn is_uniwill_brand_host() -> bool {
+    const BRANDS: [&str; 9] = [
+        "MECHREVO", "TONGFANG", "UNIWILL", "XMG", "SCHENKER", "ELUKTRONICS", "TUXEDO",
+        "HASEE", "MACHENIKE",
+    ];
+    ["sys_vendor", "board_vendor", "board_name", "product_name"].iter().any(|field| {
+        linux::text(Path::new("/sys/class/dmi/id").join(field)).is_some_and(|value| {
+            let value = value.to_ascii_uppercase();
+            BRANDS.iter().any(|brand| value.contains(brand))
+        })
     })
 }
 
@@ -1161,7 +1188,7 @@ struct UniwillCapsState {
 }
 
 fn read_uniwill_caps(profile: &GpuPowerProfile) -> Result<Option<UniwillCapsState>, String> {
-    if !is_mechrevo_host() {
+    if !is_uniwill_brand_host() && !Path::new(ACPI_CALL_PATH).exists() {
         return Ok(None);
     }
     let gfid = match acpi_call_int("\\_SB.INOU.ECRR 0x07D2") {
@@ -1211,7 +1238,7 @@ fn ensure_uniwill_ec_caps(caps: &UniwillCapsState) -> Result<(), String> {
     Ok(())
 }
 
-fn try_unlock_uniwill_gpu_power(index: &str, target_w: f64, profile: &GpuPowerProfile) -> Result<Option<f64>, String> {
+fn try_unlock_uniwill_gpu_power(index: &str, target_w: f64, profile: &GpuPowerProfile) -> Result<Option<GpuPowerLimit>, String> {
     let Some(caps) = read_uniwill_caps(profile)? else {
         return Ok(None);
     };
@@ -1226,6 +1253,9 @@ fn try_unlock_uniwill_gpu_power(index: &str, target_w: f64, profile: &GpuPowerPr
         caps.max_ctgp_w,
         caps.max_db_w,
     );
+    if plan.enable_db && target_w > f64::from(plan.expected_enforced_w) {
+        return Err(format!("Requested {target_w} W exceeds firmware budget {} W", plan.expected_enforced_w));
+    }
     let wanted_acbt = u64::from(plan.ctgp_w) * 8;
     ensure_uniwill_ec_caps(&caps)?;
     if plan.enable_db {
@@ -1234,6 +1264,11 @@ fn try_unlock_uniwill_gpu_power(index: &str, target_w: f64, profile: &GpuPowerPr
         acpi_call_raw(&format!("\\_SB.INOU.ECRW 0x07D5 0x{:02x}", plan.db_w))?;
         acpi_call_raw(&format!("\\_SB.INOU.PWDB 0x{:x}", u64::from(plan.db_w) * 8))?;
         acpi_call_raw("\\_SB.PCI0.SBRG.EC0._Q84")?;
+        // The NPCF/EC readback contract is specific to this board.
+        if linux::text(Path::new("/sys/class/dmi/id/board_name")).as_deref() == Some("CANGLONG Series-X6xR55xY") {
+            let gpu = index.parse::<u32>().map_err(|e| e.to_string())?;
+            return boost::confirm(gpu, target_w, plan).map(Some);
+        }
     } else {
         if cur_dbac == 0 || cur_0743 != 0x02 || profile.enforced_w > profile.default_w + f64::from(caps.max_ctgp_w) + 0.5 {
             acpi_call_raw("\\_SB.INOU.ECRW 0x0743 0x02")?;
@@ -1249,18 +1284,20 @@ fn try_unlock_uniwill_gpu_power(index: &str, target_w: f64, profile: &GpuPowerPr
     }
 
     let expected = f64::from(plan.expected_enforced_w);
-    let mut latest = gpu_power_profile(index).enforced_w;
+    let mut latest = try_gpu_power_profile(index);
     for attempt in 0..20 {
-        if (latest - expected).abs() <= 0.5 || (plan.enable_db && latest >= expected - 0.5) {
+        if latest.as_ref().is_ok_and(|p| {
+            (p.enforced_w - expected).abs() <= 0.5 || (plan.enable_db && p.enforced_w >= expected - 0.5)
+        }) {
             break;
         }
         if attempt == 5 && !plan.enable_db {
             let _ = acpi_call_raw(&format!("\\_SB.INOU.PWBT 0x{wanted_acbt:x}"));
         }
         thread::sleep(Duration::from_millis(100));
-        latest = gpu_power_profile(index).enforced_w;
+        latest = try_gpu_power_profile(index);
     }
-    Ok(Some(latest))
+    fixed_power_limit(target_w, latest?.enforced_w).map(Some)
 }
 
 fn gpu_power_sample(index: &str) -> Option<(f64, u64, u64)> {
@@ -1559,7 +1596,9 @@ fn restore_gpu_mem_clock_window(index: &str) {
     }
 }
 
+#[derive(Debug)]
 struct GpuPowerLimit {
+    boost: Option<BoostBudget>,
     target: Option<f64>,
     start_governor: bool,
     note: String,
@@ -1571,15 +1610,22 @@ fn configure_gpu_power(index: &str, watts: f64) -> Result<GpuPowerLimit, String>
         Ok(text) | Err(text) => text.to_lowercase(),
     };
     if !response.contains("not supported") && !response.contains("not permitted") {
-        return result.map(|note| GpuPowerLimit { target: None, start_governor: false, note });
+        return result.map(|note| GpuPowerLimit { boost: None, target: None, start_governor: false, note });
     }
 
     let profile = try_gpu_power_profile(index)?;
     let min = profile.min_w.max(1.0);
-    let target = watts.clamp(min, profile.max_w.max(min));
-    let firmware_limit = try_unlock_uniwill_gpu_power(index, target, &profile)?;
-    let enforced = firmware_limit.unwrap_or(profile.enforced_w);
-    if target > enforced + 1.0 {
+    if !(min..=profile.max_w).contains(&watts) {
+        return Err(format!("GPU target {watts} W outside supported range {min}–{} W", profile.max_w));
+    }
+    match try_unlock_uniwill_gpu_power(index, watts, &profile)? {
+        Some(limit) => Ok(limit),
+        None => fixed_power_limit(watts, profile.enforced_w),
+    }
+}
+
+fn fixed_power_limit(target: f64, enforced: f64) -> Result<GpuPowerLimit, String> {
+    if target > enforced + 0.5 {
         return Err(format!("Firmware power ceiling stayed at {enforced:.0} W (target {target:.0} W)"));
     }
     let start_governor = target < enforced - 0.5;
@@ -1588,7 +1634,7 @@ fn configure_gpu_power(index: &str, watts: f64) -> Result<GpuPowerLimit, String>
     } else {
         format!("Firmware ceiling {enforced:.0} W (target {target:.0} W; governor idle)")
     };
-    Ok(GpuPowerLimit { target: Some(target), start_governor, note })
+    Ok(GpuPowerLimit { boost: None, target: Some(target), start_governor, note })
 }
 
 fn finish_gpu_power_change(
@@ -1598,14 +1644,14 @@ fn finish_gpu_power_change(
     mut store: impl FnMut(Option<f64>) -> Result<(), String>,
     index: &str,
     mut start: impl FnMut(&str) -> Result<(), String>,
-) -> Result<String, String> {
+) -> Result<GpuPowerLimit, String> {
     let target_may_have_changed = candidate.is_ok();
     let result = candidate.and_then(|limit| {
         store(limit.target)?;
         if limit.start_governor {
             start(index)?;
         }
-        Ok(limit.note)
+        Ok(limit)
     });
     let Err(error) = result else { return result };
     let restored = (|| {
@@ -1655,7 +1701,7 @@ mod power_change_tests {
         let started = RefCell::new(Vec::new());
         let target = Cell::new(Some(60.0));
         let error = finish_gpu_power_change(
-            Ok(GpuPowerLimit { target: Some(50.0), start_governor: true, note: String::new() }),
+            Ok(GpuPowerLimit { boost: None, target: Some(50.0), start_governor: true, note: String::new() }),
             target.get(), Some("1"), |watts| { target.set(watts); Ok(()) }, "0",
             |index| {
                 started.borrow_mut().push((index.to_owned(), target.get()));
@@ -1667,13 +1713,46 @@ mod power_change_tests {
     }
 }
 
+mod power_source;
+
+fn power_source_error(target: f64, profile: &GpuPowerProfile, source: Option<u32>) -> Option<String> {
+    if target <= profile.enforced_w + 0.5 || profile.enforced_w >= profile.default_w {
+        return None;
+    }
+    let reason = match source {
+        Some(2) => "NVIDIA reports an undersized adapter",
+        Some(1) => "NVIDIA reports battery power",
+        _ => return None,
+    };
+    Some(format!(
+        "{reason}. GPU cap {:.1} W, requested {target:.1} W. Reconnect a full-rated AC adapter and retry.",
+        profile.enforced_w
+    ))
+}
+
 fn apply_gpu(request: &GpuRequest, report: &mut Report) {
     let index_str = request.index.unwrap_or(0).to_string();
     let clock_managed =
         request.lock_gpu_clocks.is_some() || request.reset_gpu_clocks == Some(true);
     let mem_managed =
         request.lock_memory_clocks.is_some() || request.reset_memory_clocks == Some(true);
-    let manages_limit = clock_managed || mem_managed || request.power_limit_w.is_some();
+    // Reject an externally limited increase before disturbing the governor
+    // or writing EC settings. Independent clock/persistence changes still apply.
+    let power_request = request.power_limit_w.filter(|&watts| {
+        // NVML power-source semantics are vendor/brand independent: refuse a
+        // boost above the driver's enforced ceiling on battery or undersized
+        // adapters before touching clocks or EC firmware.
+        if let Ok(profile) = try_gpu_power_profile(&index_str) {
+            if let Some(error) = power_source_error(
+                watts, &profile, power_source::read(request.index.unwrap_or(0)),
+            ) {
+                report.record("gpu/power-limit", Err(error));
+                return false;
+            }
+        }
+        true
+    });
+    let manages_limit = clock_managed || mem_managed || power_request.is_some();
     let _lock = if manages_limit {
         ensure_runtime_dir();
         let path = runtime_state_dir().join("gpu-apply.lock");
@@ -1754,13 +1833,16 @@ fn apply_gpu(request: &GpuRequest, report: &mut Report) {
             restore_gpu_mem_clock_window(index);
         }
     }
-    if let Some(watts) = request.power_limit_w {
+    if let Some(watts) = power_request {
         let candidate = configure_gpu_power(&index_str, watts);
         let result = finish_gpu_power_change(
             candidate, previous_target, previous_governor.as_deref(),
             store_gpu_power_target, &index_str, spawn_power_governor,
         );
-        report.record("gpu/power-limit", result);
+        if let Ok(limit) = &result {
+            report.gpu_boost = limit.boost;
+        }
+        report.record("gpu/power-limit", result.map(|limit| limit.note));
     } else if let Some(index) = previous_governor {
         if let Err(error) = spawn_power_governor(&index) {
             let cleanup = store_gpu_power_target(None).err();
@@ -1806,6 +1888,13 @@ fn apply_smu(request: &SmuRequest, report: &mut Report) {
         ("-e", request.stapm_time),
         ("-f", request.tctl_temp),
     ];
+    if wanted.iter().all(|(_, value)| value.is_none()) {
+        return;
+    }
+    if wanted.iter().any(|(_, v)| v.is_some_and(|value| value > u64::from(u32::MAX))) {
+        report.record("smu/ryzenadj", Err("SMU argument exceeds 32 bits".into()));
+        return;
+    }
     if smu_tool().is_none() && Path::new(SMU_DIR).is_dir() && is_zen5_mobile() {
         let direct: [(&str, u32, Option<u64>); 6] = [
             ("smu/stapm", MP1_STAPM_LIMIT, request.stapm_limit_mw),
@@ -1878,9 +1967,9 @@ fn verify_tuning_status(request: &Request, report: &mut Report) {
 }
 
 pub fn apply(request: &Request) -> Value {
-    let mut report = Report { items: Vec::new() };
+    let mut report = Report { items: Vec::new(), gpu_boost: None };
     apply_cpu(&request.cpu, &mut report);
-    apply_power(&request.power, &mut report);
+    powercap::apply(&sys(POWERCAP_DIR), &request.power, &mut report);
     apply_smu(&request.smu, &mut report);
     apply_gpu(&request.gpu, &mut report);
     if request.verify {
@@ -1892,6 +1981,7 @@ pub fn apply(request: &Request) -> Value {
         .filter(|item| item["ok"] == json!(false))
         .count();
     json!({
+        "gpu_boost": report.gpu_boost,
         "applied": report.items.len() - failed,
         "failed": failed,
         "results": report.items,
@@ -2128,22 +2218,7 @@ pub fn cli_tune(pairs: &[String]) -> Result<Value, String> {
                 let constraint: u32 = constraint
                     .parse()
                     .map_err(|_| format!("Invalid constraint index: {constraint}"))?;
-                let entry = match domains.iter_mut().find(|item| item.id == domain) {
-                    Some(entry) => entry,
-                    None => {
-                        domains.push(PowerDomainRequest {
-                            id: domain,
-                            ..PowerDomainRequest::default()
-                        });
-                        domains.last_mut().expect("pushed")
-                    }
-                };
-                if value.eq_ignore_ascii_case("off") {
-                    entry.enabled = Some(false);
-                } else {
-                    entry.limit_mw = Some((cli_watt(value)? * 1000.0) as u64);
-                    entry.constraint = Some(constraint);
-                }
+                powercap::set_constraint(&mut domains, domain, constraint, value)?;
             }
         }
     }
@@ -2314,6 +2389,7 @@ mod tests {
         let row = gpu_row(
             "0, NVIDIA GeForce RTX 5090 Laptop GPU, Disabled, 49, 22, 24463, 1600, \
              26.40, [N/A], 95.00, 5.00, 175.00, 95.00, 1425, 3090, 9001, 14001",
+            super::GPU_FIELDS_MODERN,
         )
         .unwrap();
         assert_eq!(row["power_draw_w"], serde_json::json!(26.4));
@@ -2321,6 +2397,35 @@ mod tests {
         assert_eq!(row["enforced_power_limit_w"], serde_json::json!(95.0));
         assert_eq!(row["sm_clock_mhz"], serde_json::json!(1425.0));
         assert_eq!(row["mem_clock_mhz"], serde_json::json!(9001.0));
+        assert_eq!(row["series"], serde_json::json!("RTX 50"));
+        assert_eq!(row["architecture"], serde_json::json!("Blackwell"));
+    }
+
+    #[test]
+    fn gpu_row_works_for_older_drivers_without_enforced_field() {
+        // RTX 30 / 40 drivers do not expose `enforced.power.limit` or
+        // `power.default_limit`: missing columns fall back to power.limit,
+        // series/architecture classification still works.
+        let row = gpu_row(
+            "0, NVIDIA GeForce RTX 3060 Laptop GPU, Disabled, 45, 10, 6144, 900, \
+             15.20, 80.00, 5.00, 130.00, 900, 1700, 6000, 7000",
+            super::GPU_FIELDS_COMPAT,
+        )
+        .unwrap();
+        assert_eq!(row["series"], serde_json::json!("RTX 30"));
+        assert_eq!(row["architecture"], serde_json::json!("Ampere"));
+        assert_eq!(row["enforced_power_limit_w"], serde_json::json!(80.0));
+        assert_eq!(row["power_limit_w"], serde_json::json!(80.0));
+        assert_eq!(row["sm_max_mhz"], serde_json::json!(1700.0));
+
+        let row40 = gpu_row(
+            "0, NVIDIA GeForce RTX 4070 Laptop GPU, Disabled, 50, 20, 8188, 1200, \
+             20.00, 90.00, 5.00, 140.00, 1100, 2100, 7000, 8000",
+            super::GPU_FIELDS_COMPAT,
+        )
+        .unwrap();
+        assert_eq!(row40["series"], serde_json::json!("RTX 40"));
+        assert_eq!(row40["architecture"], serde_json::json!("Ada Lovelace"));
     }
 
     #[test]
@@ -2481,13 +2586,42 @@ mod tests {
     }
 
     #[test]
+    fn undersized_supply_blocks_increases_only_below_base_power() {
+        use super::power_source_error;
+        let mut profile = parse_gpu_power_profile(
+            "5, 175, 95, 40",
+            "power.min_limit,power.max_limit,power.default_limit,enforced.power.limit",
+        )
+        .unwrap();
+        let error = power_source_error(175.0, &profile, Some(2)).unwrap();
+        assert!(error.contains("undersized") && error.contains("40.0 W") && error.contains("175.0 W"));
+        assert!(power_source_error(90.0, &profile, Some(1)).is_some());
+        for source in [None, Some(0), Some(99)] {
+            assert!(power_source_error(175.0, &profile, source).is_none());
+        }
+        assert!(power_source_error(35.0, &profile, Some(2)).is_none());
+        profile.enforced_w = 95.0;
+        assert!(power_source_error(175.0, &profile, Some(2)).is_none());
+        assert!(parse_gpu_power_profile(
+            "5, 175, 95, [N/A]",
+            "power.min_limit,power.max_limit,power.default_limit,enforced.power.limit",
+        )
+        .is_some());
+        assert!(parse_gpu_power_profile("[N/A], [N/A]", "power.min_limit,power.max_limit").is_none());
+    }
+
+    #[test]
     fn gpu_power_profile_and_verify_flag_parse_cleanly() {
-        let profile = parse_gpu_power_profile("5.00, 175.00, 95.00, 130.00").unwrap();
+        let profile = parse_gpu_power_profile(
+            "5.00, 175.00, 95.00, 130.00",
+            "power.min_limit,power.max_limit,power.default_limit,enforced.power.limit",
+        )
+        .unwrap();
         assert_eq!(profile.min_w, 5.0);
         assert_eq!(profile.max_w, 175.0);
         assert_eq!(profile.default_w, 95.0);
         assert_eq!(profile.enforced_w, 130.0);
-        assert!(parse_gpu_power_profile("[N/A], [N/A]").is_none());
+        assert!(parse_gpu_power_profile("[N/A], [N/A]", "power.min_limit,power.max_limit").is_none());
 
         let req_verify: Request = serde_json::from_str(r#"{"verify":true}"#).unwrap();
         assert!(req_verify.verify);

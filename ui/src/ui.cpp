@@ -1612,7 +1612,8 @@ void CapsuleSlider::set_range(double min_v, double max_v, double step_v) {
 void CapsuleSlider::set_value(double v, bool notify) {
     double snapped = min_v_ + std::round((v - min_v_) / step_v_) * step_v_;
     snapped = std::clamp(snapped, min_v_, max_v_);
-    if (std::abs(snapped - value_) < 1e-9) return;
+    if (!unset_ && std::abs(snapped - value_) < 1e-9) return;
+    unset_ = false;
     value_ = snapped;
     if (notify && on_change_) on_change_(value_);
     invalidate();

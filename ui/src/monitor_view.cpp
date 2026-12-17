@@ -1807,9 +1807,19 @@ void MonitorView::ensure_hardware_scanned(bool force) {
         add_detail_row(hw_cpu_box_, pal, i18n_->t("Freq Bounds"), buf);
     }
     if (state_ && state_->smu_live.enabled) {
-        std::snprintf(buf, sizeof(buf), "Fast %dW · Slow %dW · Tctl %d°C",
-                      state_->smu_live.fast_w, state_->smu_live.slow_w, state_->smu_live.tctl_temp);
-        add_detail_row(hw_cpu_box_, pal, "AMD SMU", buf);
+        std::string summary;
+        for (size_t i = 0; i < CpuPower::fields.size(); ++i) {
+            if (auto mw = state_->smu_last[CpuPower::fields[i]].opt_int()) {
+                static constexpr const char* labels[] = {"STAPM", "Slow", "Fast"};
+                std::snprintf(buf, sizeof(buf), "%s%s %.1fW", summary.empty() ? "" : " · ", labels[i], *mw / 1000.0);
+                summary += buf;
+            }
+        }
+        if (auto temp = state_->smu_last["tctlTemp"].opt_int()) {
+            if (!summary.empty()) summary += " · ";
+            summary += "Tctl " + std::to_string(*temp) + "°C";
+        }
+        if (!summary.empty()) add_detail_row(hw_cpu_box_, pal, "AMD SMU", summary);
     }
 
     // CCD0 & CCD1 Status & Kernel PBO (from sysfs + ryzen_smu_drv)

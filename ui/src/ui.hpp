@@ -533,6 +533,9 @@ public:
                   CapsuleTone tone = CapsuleTone::Accent);
 
     void set_range(double min_v, double max_v, double step_v = 1.0);
+    // Write-only controls can start without a known value. The first click
+    // at the minimum must still count as an explicit selection.
+    void set_unset() { unset_ = true; value_ = min_v_; set_value_text("—"); }
     void set_value(double v, bool notify = false);
     double value() const { return value_; }
     bool is_dragging() const { return dragging_; }
@@ -563,6 +566,7 @@ private:
     bool has_custom_grad_ = false;
     Rgba grad_l_;
     Rgba grad_r_;
+    bool unset_ = false;
     bool dragging_ = false;
     std::function<void(double)> on_change_;
 };
@@ -932,9 +936,10 @@ private:
 // Convenience helper matching GTK4 make_kv_row ergonomics
 template <typename T>
 T* add_kv_row(Box* parent, const ThemePalette* pal, const std::string& key_text,
-              std::unique_ptr<T> right_widget) {
+              std::unique_ptr<T> right_widget, Box** out_row = nullptr) {
     auto* row = parent->add<Box>(pal, Orientation::Horizontal, 10.0);
     row->set_cross_align(Align::Center);
+    if (out_row) *out_row = row;
     auto* lbl = row->add<Label>(pal, key_text, 11.5, false, false, true);
     lbl->set_flex_grow(1.0);
     lbl->set_ellipsize(true);

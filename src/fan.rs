@@ -1220,34 +1220,27 @@ impl Session {
         }
 
         if let Some(state) = self.ec_active.clone() {
-            match state.kind {
+            let next = match state.kind {
                 Kind::Curve | Kind::SoftwareAuto => {
-                    if let Some(temp) = self.temp_for(state.source) {
-                        if let Some(next) =
-                            step_towards(state.applied, curve_duty(&state.points, temp).max(MIN_FAN_DUTY))
-                        {
-                            if let Err(error) = self.ec_write(&state.profile, next) {
-                                return Some(self.fail_safe(&error));
-                            }
-                            if let Some(state) = self.ec_active.as_mut() {
-                                state.applied = next;
-                                state.last_assert = Instant::now();
-                            }
-                            update = Some(self.report(None));
-                        }
-                    } else {
+                    let Some(temp) = self.temp_for(state.source) else {
                         return Some(self.fail_safe("Fan curve lost temperature reading"));
-                    }
+                    };
+                    step_towards(state.applied, curve_duty(&state.points, temp).max(MIN_FAN_DUTY))
                 }
-                Kind::Manual => {
-                    if state.last_assert.elapsed() >= KEEPALIVE {
-                        if let Err(error) = self.ec_write(&state.profile, state.applied) {
-                            return Some(self.fail_safe(&error));
-                        }
-                        if let Some(state) = self.ec_active.as_mut() {
-                            state.last_assert = Instant::now();
-                        }
-                    }
+                Kind::Manual => None,
+            };
+            // Firmware can reclaim the EC even while the curve is flat.
+            if next.is_some() || state.last_assert.elapsed() >= KEEPALIVE {
+                let duty = next.unwrap_or(state.applied);
+                if let Err(error) = self.ec_write(&state.profile, duty) {
+                    return Some(self.fail_safe(&error));
+                }
+                if let Some(active) = self.ec_active.as_mut() {
+                    active.applied = duty;
+                    active.last_assert = Instant::now();
+                }
+                if next.is_some() {
+                    update = Some(self.report(None));
                 }
             }
         }
@@ -2113,6 +2106,11 @@ mod tests {
         }
         session.ec_take_over(profile, vec![Point { c: 30, duty: 30 }, Point { c: 80, duty: 80 }],
                              Source::Cpu, None);
+        let expected = fs::read(&path).unwrap();
+        fs::write(&path, bytes).unwrap(); // firmware reclaimed both registers
+        session.ec_active.as_mut().unwrap().last_assert = Instant::now() - KEEPALIVE;
+        assert!(session.tick().is_none());
+        assert_eq!(fs::read(&path).unwrap(), expected);
         fs::remove_file(hw.join("temp1_input")).unwrap();
         assert!(session.tick().is_some());
         assert!(session.ec_active.is_none());

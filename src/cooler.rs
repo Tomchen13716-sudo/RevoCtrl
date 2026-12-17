@@ -482,10 +482,11 @@ impl Cooler {
                 Ok(json!({"event": "sent", "component": "pump", "value": mode, "duty": duty}))
             }
             Request::Fan { duty } => {
+                self.apply_fan_duty(duty)?;
                 if let Some(curve) = self.link.curve.as_mut() {
                     curve.enabled = false;
                 }
-                self.apply_fan_duty(duty)?;
+                self.link.next_curve = None;
                 Ok(json!({"event": "sent", "component": "fan", "value": duty}))
             }
             Request::FanCurve {

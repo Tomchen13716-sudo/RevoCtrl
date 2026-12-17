@@ -113,8 +113,12 @@ fi
 
 HAS_PREBUILT=0
 HAS_SOURCE=0
+HAS_BUNDLE=0
 if [[ -x "$ROOT_DIR/bin/revo-ctrl-daemon" && -x "$ROOT_DIR/bin/revo-ctrl-hw" && -x "$ROOT_DIR/bin/revo-ctrl-ui" ]]; then
     HAS_PREBUILT=1
+fi
+if [[ -x "$ROOT_DIR/lib/ld-linux-x86-64.so.2" && -x "$ROOT_DIR/revo-ctrl-daemon" && -x "$ROOT_DIR/revo-ctrl-ui" && -x "$ROOT_DIR/revo-ctrl-hw" ]]; then
+    HAS_BUNDLE=1
 fi
 if [[ -f "$ROOT_DIR/Cargo.toml" && -f "$ROOT_DIR/ui/CMakeLists.txt" ]]; then
     HAS_SOURCE=1
@@ -130,7 +134,7 @@ else
     exit 1
 fi
 
-if [[ "$MODE" == "prebuilt" ]]; then
+if [[ "$MODE" == "prebuilt" && $HAS_BUNDLE -eq 0 ]]; then
     GLIBC_VER="$(ldd --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || echo "0.0")"
     if [[ "$(printf '%s\n' "2.39" "$GLIBC_VER" | sort -V | head -n1)" != "2.39" ]]; then
         warn "Prebuilt binaries require glibc >= 2.39 (detected glibc $GLIBC_VER)."
@@ -247,12 +251,16 @@ install_deps_zypper() {
     fi
 }
 
-case "$PKG_MGR" in
-    apt) install_deps_apt ;;
-    pacman) install_deps_pacman ;;
-    dnf) install_deps_dnf ;;
-    zypper) install_deps_zypper ;;
-esac
+if [[ "$MODE" == "prebuilt" && $HAS_BUNDLE -eq 1 ]]; then
+    ok "Bundled runtime (glibc, libraries, fonts) detected; skipping system library packages."
+else
+    case "$PKG_MGR" in
+        apt) install_deps_apt ;;
+        pacman) install_deps_pacman ;;
+        dnf) install_deps_dnf ;;
+        zypper) install_deps_zypper ;;
+    esac
+fi
 
 # 3. Prepare binaries (verify prebuilt or compile from source)
 if [[ "$MODE" == "source" ]]; then
@@ -297,14 +305,27 @@ if [[ "$MODE" == "source" ]]; then
     BIN_DAEMON="$ROOT_DIR/target/release/revo-ctrl-daemon"
     BIN_HW="$ROOT_DIR/target/release/revo-ctrl-hw"
     BIN_UI="$ROOT_DIR/ui/build/revo-ctrl-ui"
+elif [[ $HAS_BUNDLE -eq 1 ]]; then
+    # Wrappers at the pack root load bin/<name> through the bundled glibc.
+    BIN_DAEMON="$ROOT_DIR/revo-ctrl-daemon"
+    BIN_HW="$ROOT_DIR/revo-ctrl-hw"
+    BIN_UI="$ROOT_DIR/revo-ctrl-ui"
 else
     BIN_DAEMON="$ROOT_DIR/bin/revo-ctrl-daemon"
     BIN_HW="$ROOT_DIR/bin/revo-ctrl-hw"
     BIN_UI="$ROOT_DIR/bin/revo-ctrl-ui"
 fi
 
+verify_binary() {
+    local b="$1"
+    if [[ "$MODE" == "prebuilt" && $HAS_BUNDLE -eq 1 ]]; then
+        "$b" --help >/dev/null 2>&1
+    else
+        ! ldd "$b" 2>&1 | grep -q "not found" && "$b" --help >/dev/null 2>&1
+    fi
+}
 for b in "$BIN_DAEMON" "$BIN_HW" "$BIN_UI"; do
-    if ldd "$b" 2>&1 | grep -q "not found" || ! "$b" --help >/dev/null 2>&1; then
+    if ! verify_binary "$b"; then
         if [[ "$MODE" == "prebuilt" && $HAS_SOURCE -eq 1 ]]; then
             warn "Prebuilt $(basename "$b") is incompatible with host runtime libraries; retrying from source..."
             retry_args=(--source)
@@ -313,22 +334,31 @@ for b in "$BIN_DAEMON" "$BIN_HW" "$BIN_UI"; do
             exec "$0" "${retry_args[@]}"
         fi
         err "Runtime verification failed for $(basename "$b"):"
-        ldd "$b" | grep "not found" >&2 || true
+        if [[ "$MODE" != "prebuilt" || $HAS_BUNDLE -eq 0 ]]; then
+            ldd "$b" | grep "not found" >&2 || true
+        fi
         exit 1
     fi
 done
 ok "Verified binary runtime libraries."
 
 # 4. Stop existing instances & install system-wide
-if pgrep -x revo-ctrl-ui >/dev/null 2>&1 || pgrep -x revo-ctrl-daemo >/dev/null 2>&1; then
-    info "Stopping running RevoCtrl instances before upgrading..."
-    pkill -x revo-ctrl-ui 2>/dev/null || true
+# Bundled builds run through our glibc loader, so comm/exe is ld-linux rather
+# than revo-ctrl-*; match the program path in /proc/<pid>/cmdline instead.
+revo_procs() {
+    local p tok
     for p in /proc/[0-9]*; do
-        [ -r "$p/exe" ] || continue
-        case "$(readlink "$p/exe" 2>/dev/null)" in
-            */revo-ctrl-daemon) kill "${p##*/}" 2>/dev/null || true ;;
-        esac
+        [ -r "$p/cmdline" ] || continue
+        while IFS= read -r -d '' tok; do
+            case "$tok" in
+                */revo-ctrl-daemon|*/revo-ctrl-ui) echo "${p##*/}"; break ;;
+            esac
+        done < "$p/cmdline" 2>/dev/null
     done
+}
+if [[ -n "$(revo_procs)" ]]; then
+    info "Stopping running RevoCtrl instances before upgrading..."
+    for pid in $(revo_procs); do kill "$pid" 2>/dev/null || true; done
     sleep 0.5
 fi
 
@@ -336,9 +366,32 @@ LAUNCHER_SRC="$ROOT_DIR/packaging/revo-ctrl"
 [[ -f "$LAUNCHER_SRC" ]] || LAUNCHER_SRC="$ROOT_DIR/bin/revo-ctrl"
 info "Installing RevoCtrl binaries to $INSTALL_LIBEXEC ..."
 as_root install -d -m 0755 "$INSTALL_LIBEXEC" /usr/local/bin "$DESKTOP_DIR" "$ICON_DIR"
-as_root install -o root -g root -m 0755 "$BIN_DAEMON" "$INSTALL_LIBEXEC/revo-ctrl-daemon"
-as_root install -o root -g root -m 0755 "$BIN_HW" "$INSTALL_LIBEXEC/revo-ctrl-hw"
-as_root install -o root -g root -m 0755 "$BIN_UI" "$INSTALL_LIBEXEC/revo-ctrl-ui"
+if [[ "$MODE" == "prebuilt" && $HAS_BUNDLE -eq 1 ]]; then
+    info "Installing bundled runtime (loader, libraries, fonts)..."
+    as_root rm -rf "$INSTALL_LIBEXEC/lib" "$INSTALL_LIBEXEC/bin" "$INSTALL_LIBEXEC/fonts" "$INSTALL_LIBEXEC/etc"
+    as_root install -d -m 0755 "$INSTALL_LIBEXEC/lib" "$INSTALL_LIBEXEC/bin" "$INSTALL_LIBEXEC/fonts" "$INSTALL_LIBEXEC/etc/fonts"
+    for f in "$ROOT_DIR"/lib/*; do
+        [[ -f "$f" ]] || continue
+        mode=0644
+        [[ "$(basename "$f")" == ld-linux-x86-64.so.2 ]] && mode=0755
+        as_root install -o root -g root -m "$mode" "$f" "$INSTALL_LIBEXEC/lib/$(basename "$f")"
+    done
+    for f in "$ROOT_DIR"/fonts/*; do
+        [[ -f "$f" ]] || continue
+        as_root install -o root -g root -m 0644 "$f" "$INSTALL_LIBEXEC/fonts/$(basename "$f")"
+    done
+    as_root install -o root -g root -m 0644 "$ROOT_DIR/etc/fonts/fonts.conf" "$INSTALL_LIBEXEC/etc/fonts/fonts.conf"
+    as_root install -o root -g root -m 0755 "$ROOT_DIR/bin/revo-ctrl-daemon" "$INSTALL_LIBEXEC/bin/revo-ctrl-daemon"
+    as_root install -o root -g root -m 0755 "$ROOT_DIR/bin/revo-ctrl-hw" "$INSTALL_LIBEXEC/bin/revo-ctrl-hw"
+    as_root install -o root -g root -m 0755 "$ROOT_DIR/bin/revo-ctrl-ui" "$INSTALL_LIBEXEC/bin/revo-ctrl-ui"
+    as_root install -o root -g root -m 0755 "$ROOT_DIR/revo-ctrl-daemon" "$INSTALL_LIBEXEC/revo-ctrl-daemon"
+    as_root install -o root -g root -m 0755 "$ROOT_DIR/revo-ctrl-hw" "$INSTALL_LIBEXEC/revo-ctrl-hw"
+    as_root install -o root -g root -m 0755 "$ROOT_DIR/revo-ctrl-ui" "$INSTALL_LIBEXEC/revo-ctrl-ui"
+else
+    as_root install -o root -g root -m 0755 "$BIN_DAEMON" "$INSTALL_LIBEXEC/revo-ctrl-daemon"
+    as_root install -o root -g root -m 0755 "$BIN_HW" "$INSTALL_LIBEXEC/revo-ctrl-hw"
+    as_root install -o root -g root -m 0755 "$BIN_UI" "$INSTALL_LIBEXEC/revo-ctrl-ui"
+fi
 as_root install -o root -g root -m 0755 "$LAUNCHER_SRC" "$INSTALL_LIBEXEC/revo-ctrl"
 if [[ -f "$ROOT_DIR/uninstall.sh" ]]; then
     as_root install -o root -g root -m 0755 "$ROOT_DIR/uninstall.sh" "$INSTALL_LIBEXEC/uninstall.sh"

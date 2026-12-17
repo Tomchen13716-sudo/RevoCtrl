@@ -36,22 +36,31 @@ A lightweight, native Linux laptop performance, cooling, RGB, and hardware monit
 - **GPU**: NVIDIA GeForce RTX 5090 Laptop GPU
 - **Verified Environment**: Ubuntu 24.04 / 26.04 LTS (`x86_64`), KDE Plasma, `tuxedo_io` (`0.3.9`), `ryzen_smu` (`0.1.7`), NVIDIA proprietary driver
 
-### Cross-Brand & Non-AMD Platform Compatibility
+### Cross-Hardware Compatibility (GPU / CPU / Board Brand)
 
-#### 1. Non-MECHREVO Chassis (Other Brands / OEMs)
+#### 0. GPU Generations (NVIDIA RTX 30 / 40 / 50 series)
+- **Adapted for RTX 30 (Ampere), 40 (Ada), and 50 (Blackwell)**: power limits, SM/memory clock locks, and monitoring all use NVIDIA's `nvidia-smi` / NVML interfaces, with no model whitelist per generation.
+- **Field compatibility**: probes both `enforced.power.limit` and the older-driver `power.limit`; either one is enough to read the power profile and constraints. The monitor path accepts both key sets too.
+- **Fallback when restricted**: if the driver/OEM refuses a direct power-limit write (common on laptops), the UI falls back to the SM-clock governor to track the target draw; unsupported or unexposed controls show as unavailable rather than reporting success.
+- **Prerequisite**: NVIDIA proprietary driver and `nvidia-smi` (kernel-level vendor driver, not bundled).
+
+#### 1. CPU Vendors (Intel / AMD)
+- **General tuning (both)**: frequency / governor / EPP / Boost and standard kernel `powercap` RAPL limits (`/sys/class/powercap`). Boost auto-detects Intel `intel_pstate/no_turbo` (inverted) and AMD/generic `cpufreq/boost`; `amd_pstate`-only status / dynamic EPP rows are hidden when their sysfs nodes are absent.
+- **AMD-specific tuning**: SMU / advanced power tuning and PBO / Curve Optimizer (`src/pbo.rs`) require the `ryzen_smu` kernel driver (`/sys/kernel/ryzen_smu_drv`) or `ryzenadj` / `ryzenadj-ng`; enabled when present, shown unavailable otherwise.
+
+#### 2. Board / Chassis Brands (EC & Fans)
+- **Uniwill EC capability queries**: recognized brands include MECHREVO, Tongfang, Uniwill, XMG, SCHENKER, ELUKTRONICS, TUXEDO, HASEE, and MACHENIKE; any other brand exposing `/proc/acpi/call` also gets Uniwill EC probing instead of being disabled by name.
+- **Other brands/chassis**: RGB (`src/lighting.rs`) depends on ITE 8291/8233 USB HID (`048d:600b` / `048d:7001`) and a specific `report_descriptor`, so only the same ITE controller works; fans fall back `/dev/tuxedo_io` → standard `hwmon` PWM → `ec_sys` (needs a model EC profile in `/etc/revo-ctrl/fan-ec`).
 - **RGB Lighting (Incompatible)**: `src/lighting.rs` hardcodes matching for ITE 8291/8233 USB HID devices (`048d:600b` / `048d:7001`) and specific `report_descriptor` structures. Only MECHREVO / Tongfang / Uniwill chassis equipped with the same ITE controller are supported; other chassis will not be recognized.
 - **Fan Control (Partially Compatible)**: `src/fan.rs` automatically falls back in the following priority order:
   1. `/dev/tuxedo_io` (Uniwill / MECHREVO-specific, see `src/tuxedo.rs`);
   2. **Standard kernel `hwmon` PWM nodes (`/sys/class/hwmon`)**: works generically as long as the target laptop's kernel driver exposes standard `hwmon` PWM interfaces;
   3. **`ec_sys` debugfs (`/sys/kernel/debug/ec/ec0/io`, see `src/fan_ec.rs`)**: requires manually providing an EC register profile for the target model in `/etc/revo-ctrl/fan-ec`.
 
-#### 2. Non-AMD CPUs (e.g. Intel Platforms)
-- **General Tuning (Compatible)**: CPU frequency / governor / EPP / Boost, standard kernel `powercap` RAPL power limits (`/sys/class/powercap`), and NVIDIA GPU tuning in `src/tuning.rs` all rely on generic Linux interfaces and work normally on Intel CPUs.
-- **AMD-Exclusive Tuning (Incompatible)**: Advanced SMU / power tuning in `src/tuning.rs` (as well as AMD PBO / Curve Optimizer in `src/pbo.rs`) depends on the `ryzen_smu` kernel driver (`/sys/kernel/ryzen_smu_drv`) or `ryzenadj` / `ryzenadj-ng`, and will be detected as unavailable on non-AMD platforms.
-
 ### Untested Environments & Versions Notice
-- Packaging and installers for **Fedora / RHEL / Rocky (`dnf`)**, **Arch / Manjaro (`pacman`)**, **openSUSE (`zypper`)**, and older **`glibc < 2.39` distributions** (such as Ubuntu 22.04, Debian 12, Rocky 9) are provided based on standard package conventions, **but have not yet been verified on bare metal**.
-- **Stock GNOME, XFCE, Cinnamon, X11-only sessions, Intel-based laptops, and other OEM / non-Uniwill EC models** have not been comprehensively tested; some controls may appear read-only or unavailable depending on kernel interfaces exposed by your hardware.
+- Packaging and installers for **Fedora / RHEL / Rocky (`dnf`)**, **Arch / Manjaro (`pacman`)**, and **openSUSE (`zypper`)** follow standard package conventions and ship a bundled runtime, **but have not been verified distro-by-distro on bare metal**.
+- **GPU/CPU generation adaptation is code-level compatibility**: RTX 30/40/50 and Intel/AMD field probing and fallbacks are implemented to spec and covered by unit tests, but only 9955HX3D + RTX 5090 has been fully verified on hardware; RTX 30/40, Intel platforms, and other board brands still need community testing—some controls may appear read-only or unavailable depending on your driver/EC.
+- **Stock GNOME, XFCE, Cinnamon, and X11-only sessions** have not been comprehensively tested.
 - Community testing reports, bug fixes, and hardware compatibility PRs are very welcome.
 
 ---
@@ -60,7 +69,7 @@ A lightweight, native Linux laptop performance, cooling, RGB, and hardware monit
 
 Ready-to-use release packages are available in [`releases/`](releases/) (verify integrity with `cd releases && sha256sum -c SHA256SUMS.txt`):
 
-### Option 1: Debian / Ubuntu / Linux Mint / Pop!_OS (`.deb`, `glibc >= 2.39`)
+### Option 1: Debian / Ubuntu / Linux Mint / Pop!_OS (`.deb`, bundled runtime)
 
 Double-click `revo-ctrl_<version>_amd64.deb` in your software center, or run:
 
@@ -68,11 +77,11 @@ Double-click `revo-ctrl_<version>_amd64.deb` in your software center, or run:
 sudo apt install ./releases/revo-ctrl_*_amd64.deb
 ```
 
-> Use `sudo apt install ./file.deb` (not bare `dpkg -i`) so required runtime libraries are installed automatically. Uninstall anytime with `sudo apt remove revo-ctrl`.
+> The package bundles the glibc loader, all shared libraries, and fallback fonts—no runtime libraries need installing. Only the system-provided `pkexec`/polkit is used for on-demand privilege escalation (present by default on desktop distros). Uninstall anytime with `sudo apt remove revo-ctrl`.
 
 ### Option 2: Universal Linux One-Click Installer (`.run`)
 
-Supports **Ubuntu/Debian (`apt`)**, **Fedora/RHEL/Rocky (`dnf`)**, **Arch/Manjaro (`pacman`)**, and **openSUSE (`zypper`)**, with automatic fallback to source build on older distros (`glibc < 2.39`):
+Ships the glibc loader, full shared-library closure, and fallback fonts; supports **Ubuntu/Debian**, **Fedora/RHEL/Rocky**, **Arch/Manjaro**, **openSUSE** and other x86_64 distros. The package manager is only invoked to supply `pkexec`/polkit if missing:
 
 ```bash
 chmod +x releases/revo-ctrl-*-linux-x86_64.run
@@ -95,8 +104,9 @@ cd revo-ctrl-*-linux-x86_64-setup
 - Uninstall completely: `sudo /usr/local/libexec/revo-ctrl/uninstall.sh`
 
 ### Requirements & Limitations
-- **Architecture & prebuilt ABI**: `x86_64` Linux only (ARM64 is not supported). Prebuilt binaries require `glibc >= 2.39` and `libstdc++ >= 13`.
-- **Network required during install**: The release packages are not offline bundles. Installing missing runtime dependencies requires internet access; older `glibc < 2.39` distros that fall back to source builds additionally require dev packages, `sh.rustup.rs` (if Rust `< 1.82`), and `crates.io` (crates are not vendored).
+- **Architecture & offline runtime**: `x86_64` Linux only (ARM64 is not supported). Release packages bundle `lib/ld-linux-x86-64.so.2`, a 55-library closure, and DejaVu/WQY fonts; normal installation and use need no network and no system runtime libraries.
+- **Still system-level prerequisites**: `pkexec`/polkit (preinstalled on normal desktop distros; the installer tries the system package manager if absent); GPU controls need the NVIDIA proprietary driver and AMD PBO/SMU needs the `ryzen_smu` kernel module (vendor kernel drivers are not bundled).
+- **Size**: about 20 MB larger than an unbundled build (glibc plus the Mesa/GTK/D-Bus closure).
 - **Desktop tray visibility**: KDE Plasma, XFCE, and Cinnamon show the tray icon natively; stock GNOME requires an AppIndicator extension (the main window still launches normally from the app menu or `revo-ctrl`).
 
 ---
@@ -172,6 +182,7 @@ A ~490px macOS-inspired single-column quick panel ideal for everyday switching: 
 - Toggle **CPU Boost** and **Limit Turbo on Battery** (automatically disables turbo when unplugged and restores it on AC).
 - Adjust **Min / Max CPU Frequency**, **Governor** (`performance`, `powersave`, etc.), and **Energy Performance Preference (EPP)**.
 - Expand **CPU Scope, `amd_pstate` & SMU Limits** for per-policy / all-core scope, `amd_pstate` mode, and fast/slow/STAPM/Tctl thermal limits.
+- In the **Power & CPU** expander, drag **PL1 / PL2 / PL Peak** and click **Apply**. Native RAPL uses the long-term, short-term and peak constraints of package-0. Missing limits are disabled. On AMD, enable **AMD SMU Power** to edit STAPM, Slow PPT and Fast PPT respectively. These are functional analogues of the Intel controls. Write-only limits show the last accepted setting or “—” if unknown. The switch only unlocks editing. Turning it off does not reset firmware limits.
 
 ### 4. AMD PBO & Curve Optimizer (CO)
 <p align="center">

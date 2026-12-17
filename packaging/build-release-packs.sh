@@ -51,9 +51,77 @@ fi
 
 install -m 0755 "$ROOT_DIR/packaging/revo-ctrl" "$STAGE_DIR/packaging/revo-ctrl"
 install -m 0755 "$ROOT_DIR/packaging/revo-ctrl" "$STAGE_DIR/bin/revo-ctrl"
+install -m 0755 "$ROOT_DIR/packaging/revo-ctrl" "$STAGE_DIR/revo-ctrl"
 install -m 0755 "$ROOT_DIR/target/release/revo-ctrl-daemon" "$STAGE_DIR/bin/revo-ctrl-daemon"
 install -m 0755 "$ROOT_DIR/target/release/revo-ctrl-hw" "$STAGE_DIR/bin/revo-ctrl-hw"
 install -m 0755 "$ROOT_DIR/ui/build/revo-ctrl-ui" "$STAGE_DIR/bin/revo-ctrl-ui"
+
+# --- Bundle the runtime: glibc loader, every shared library closure, fonts ---
+LOCAL_LIB_DIR=""
+for cand in /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu /usr/lib64 /lib64; do
+    [[ -d "$cand" ]] && { LOCAL_LIB_DIR="$cand"; break; }
+done
+LOADER_SRC="$(readlink -f "${LOCAL_LIB_DIR:-/lib64}/ld-linux-x86-64.so.2" 2>/dev/null || true)"
+[[ -f "$LOADER_SRC" ]] || LOADER_SRC="$(readlink -f /lib64/ld-linux-x86-64.so.2 2>/dev/null || true)"
+if [[ ! -f "${LOADER_SRC:-}" ]]; then
+    echo "ERROR: glibc loader (ld-linux-x86-64.so.2) not found" >&2
+    exit 1
+fi
+install -d "$STAGE_DIR/lib" "$STAGE_DIR/fonts" "$STAGE_DIR/etc/fonts"
+install -m 0755 "$LOADER_SRC" "$STAGE_DIR/lib/ld-linux-x86-64.so.2"
+declare -A BUNDLED_LIBS=()
+for binary in \
+    "$ROOT_DIR/target/release/revo-ctrl-daemon" \
+    "$ROOT_DIR/target/release/revo-ctrl-hw" \
+    "$ROOT_DIR/ui/build/revo-ctrl-ui"; do
+    while IFS= read -r line; do
+        case "$line" in
+            *"=> not found"*)
+                echo "ERROR: unresolved shared library in $(basename "$binary"): $line" >&2
+                exit 1
+                ;;
+            *"=> /"*)
+                lib="${line#*=> }"
+                lib="${lib%% (*}"
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        base="$(basename "$lib")"
+        [[ "$base" == "ld-linux-x86-64.so.2" || "$base" == "linux-vdso.so.1" ]] && continue
+        [[ -z "${BUNDLED_LIBS[$base]:-}" ]] || continue
+        real="$(readlink -f "$lib")"
+        if [[ ! -f "$real" ]]; then
+            echo "ERROR: shared library not found: $lib" >&2
+            exit 1
+        fi
+        BUNDLED_LIBS[$base]=1
+        install -m 0644 "$real" "$STAGE_DIR/lib/$base"
+    done < <(ldd "$binary")
+done
+# glibc NSS helpers so username/group lookups keep working under the bundled libc.
+for nss in "${LOCAL_LIB_DIR:-/lib/x86_64-linux-gnu}"/libnss_files.so.2 "${LOCAL_LIB_DIR:-/lib/x86_64-linux-gnu}"/libnss_dns.so.2; do
+    if [[ -f "$nss" && -z "${BUNDLED_LIBS[$(basename "$nss")]:-}" ]]; then
+        install -m 0644 "$nss" "$STAGE_DIR/lib/$(basename "$nss")"
+    fi
+done
+# Fallback fonts: UI's default sans/mono + a CJK face for Chinese labels.
+for font in \
+    /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+    /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
+    /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf \
+    /usr/share/fonts/truetype/wqy/wqy-microhei.ttc; do
+    [[ -f "$font" ]] && install -m 0644 "$font" "$STAGE_DIR/fonts/$(basename "$font")"
+done
+for lic in /usr/share/doc/fonts-dejavu-core/copyright /usr/share/doc/fonts-wqy-microhei/copyright; do
+    [[ -f "$lic" ]] && install -m 0644 "$lic" "$STAGE_DIR/fonts/LICENSE-$(basename "$(dirname "$lic")")"
+done
+install -m 0644 "$ROOT_DIR/packaging/fonts.conf" "$STAGE_DIR/etc/fonts/fonts.conf"
+for name in revo-ctrl-daemon revo-ctrl-hw revo-ctrl-ui; do
+    install -m 0755 "$ROOT_DIR/packaging/bundled-wrapper.sh" "$STAGE_DIR/$name"
+done
+echo "Bundled $(find "$STAGE_DIR/lib" -maxdepth 1 -type f | wc -l) runtime libraries ($(du -sh "$STAGE_DIR/lib" | cut -f1))."
 
 install -m 0644 "$ROOT_DIR/assets/revo-ctrl.desktop.in" "$STAGE_DIR/assets/revo-ctrl.desktop.in"
 install -m 0644 "$ROOT_DIR/assets/revo-ctrl.svg" "$STAGE_DIR/assets/revo-ctrl.svg"
@@ -120,10 +188,18 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         "$DEB_ROOT/usr/lib/udev/rules.d" \
         "$DEB_ROOT/usr/share/doc/revo-ctrl"
 
-    install -m 0755 "$ROOT_DIR/target/release/revo-ctrl-daemon" "$DEB_ROOT/usr/libexec/revo-ctrl/revo-ctrl-daemon"
-    install -m 0755 "$ROOT_DIR/target/release/revo-ctrl-hw" "$DEB_ROOT/usr/libexec/revo-ctrl/revo-ctrl-hw"
-    install -m 0755 "$ROOT_DIR/ui/build/revo-ctrl-ui" "$DEB_ROOT/usr/libexec/revo-ctrl/revo-ctrl-ui"
-    install -m 0755 "$ROOT_DIR/packaging/revo-ctrl" "$DEB_ROOT/usr/libexec/revo-ctrl/revo-ctrl"
+    DEB_LIBEXEC="$DEB_ROOT/usr/libexec/revo-ctrl"
+    install -d "$DEB_LIBEXEC/bin" "$DEB_LIBEXEC/lib" "$DEB_LIBEXEC/fonts" "$DEB_LIBEXEC/etc/fonts"
+    install -m 0755 "$STAGE_DIR/bin/revo-ctrl-daemon" "$DEB_LIBEXEC/bin/revo-ctrl-daemon"
+    install -m 0755 "$STAGE_DIR/bin/revo-ctrl-hw" "$DEB_LIBEXEC/bin/revo-ctrl-hw"
+    install -m 0755 "$STAGE_DIR/bin/revo-ctrl-ui" "$DEB_LIBEXEC/bin/revo-ctrl-ui"
+    cp -a "$STAGE_DIR/lib/." "$DEB_LIBEXEC/lib/"
+    cp -a "$STAGE_DIR/fonts/." "$DEB_LIBEXEC/fonts/"
+    install -m 0644 "$STAGE_DIR/etc/fonts/fonts.conf" "$DEB_LIBEXEC/etc/fonts/fonts.conf"
+    for name in revo-ctrl-daemon revo-ctrl-hw revo-ctrl-ui; do
+        install -m 0755 "$STAGE_DIR/$name" "$DEB_LIBEXEC/$name"
+    done
+    install -m 0755 "$ROOT_DIR/packaging/revo-ctrl" "$DEB_LIBEXEC/revo-ctrl"
     ln -s ../libexec/revo-ctrl/revo-ctrl "$DEB_ROOT/usr/bin/revo-ctrl"
 
     sed "s|@BIN_DIR@|/usr/bin|g" "$ROOT_DIR/assets/revo-ctrl.desktop.in" > "$DEB_ROOT/usr/share/applications/app.revo.ctrl.desktop"
@@ -171,7 +247,7 @@ Section: utils
 Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6 (>= 2.39), libstdc++6 (>= 13), libdbus-1-3, libwayland-client0, libwayland-cursor0, libxkbcommon0, libcairo2, libfreetype6, libharfbuzz0b, libfontconfig1, libx11-6, librsvg2-2, libglib2.0-0t64 | libglib2.0-0, pkexec, polkitd
+Depends: pkexec | policykit-1, polkitd | policykit-1
 Maintainer: RevoCtrl Maintainers <revo-ctrl@users.noreply.github.com>
 Description: Native Linux laptop performance, cooling, and RGB control panel
  RevoCtrl is a lightweight native Linux control panel (Rust daemon + C++20
@@ -184,12 +260,13 @@ EOF
 set -e
 case "$1" in
     remove|upgrade|deconfigure)
-        pkill -x revo-ctrl-ui 2>/dev/null || true
+        # Bundled builds run through our glibc loader, so comm/exe is ld-linux
+        # rather than revo-ctrl-*; match the program path in /proc cmdline.
         for p in /proc/[0-9]*; do
-            [ -r "$p/exe" ] || continue
-            case "$(readlink "$p/exe" 2>/dev/null)" in
-                */revo-ctrl-daemon) kill "${p##*/}" 2>/dev/null || true ;;
-            esac
+            [ -r "$p/cmdline" ] || continue
+            if { tr '\0' '\n' < "$p/cmdline"; } 2>/dev/null | grep -qE '(^|/)revo-ctrl-(daemon|ui)$'; then
+                kill "${p##*/}" 2>/dev/null || true
+            fi
         done
         ;;
 esac

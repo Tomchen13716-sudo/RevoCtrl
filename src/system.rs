@@ -847,54 +847,96 @@ fn set_touchpad(enabled: bool) -> Result<(), String> {
 
 // ---------------- NVIDIA on-demand ----------------
 
-fn parse_gpu_metrics(output: &str) -> Value {
+const GPU_METRIC_KEYS: &[&str] = &[
+    "name",
+    "temperature.gpu",
+    "utilization.gpu",
+    "memory.used",
+    "memory.total",
+    "power.draw",
+    "enforced.power.limit",
+    "clocks.current.sm",
+    "clocks.current.memory",
+];
+const GPU_METRIC_KEYS_COMPAT: &[&str] = &[
+    "name",
+    "temperature.gpu",
+    "utilization.gpu",
+    "memory.used",
+    "memory.total",
+    "power.draw",
+    "power.limit",
+    "clocks.current.sm",
+    "clocks.current.memory",
+];
+
+fn parse_gpu_metrics_with(output: &str, keys: &[&str]) -> Value {
+    let field = |idx: usize| -> &'static str {
+        match keys.get(idx).copied().unwrap_or("") {
+            "name" => "name",
+            "temperature.gpu" => "temperature_c",
+            "utilization.gpu" => "utilization",
+            "memory.used" => "memory_used_mib",
+            "memory.total" => "memory_total_mib",
+            "power.draw" => "power_draw_w",
+            "enforced.power.limit" | "power.limit" => "enforced_power_limit_w",
+            "clocks.current.sm" => "sm_clock_mhz",
+            "clocks.current.memory" => "mem_clock_mhz",
+            _ => "",
+        }
+    };
     let gpus: Vec<Value> = output
         .lines()
         .filter_map(|line| {
-            let cols: Vec<_> = line.rsplitn(9, ',').map(str::trim).collect();
-            if cols.len() != 9 {
+            let cells: Vec<&str> = line.split(',').map(str::trim).collect();
+            if cells.len() != keys.len() {
                 return None;
             }
-            let cells: Vec<&str> = cols.into_iter().rev().collect();
-            let num = |idx: usize| -> Value {
-                cells[idx]
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .map(Value::from)
-                    .unwrap_or(Value::Null)
-            };
-            Some(json!({
-                "name": cells[0].trim_matches('"'),
-                "temperature_c": num(1),
-                "utilization": num(2),
-                "memory_used_mib": num(3),
-                "memory_total_mib": num(4),
-                "power_draw_w": num(5),
-                "enforced_power_limit_w": num(6),
-                "sm_clock_mhz": num(7),
-                "mem_clock_mhz": num(8),
-            }))
+            let mut row = serde_json::Map::new();
+            for (idx, key) in keys.iter().enumerate() {
+                let name = field(idx);
+                match *key {
+                    "name" => {
+                        row.insert(name.to_owned(), json!(cells[idx].trim_matches('"')));
+                    }
+                    _ => {
+                        let value = cells[idx]
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite())
+                            .map(Value::from)
+                            .unwrap_or(Value::Null);
+                        row.insert(name.to_owned(), value);
+                    }
+                }
+            }
+            Some(Value::Object(row))
         })
         .collect();
     json!({"gpus": gpus})
 }
 
+#[cfg(test)]
+fn parse_gpu_metrics(output: &str) -> Value {
+    parse_gpu_metrics_with(output, GPU_METRIC_KEYS)
+}
+
 fn gpu_metrics() -> Result<Value, String> {
-    const KEYS: &[&str] = &[
-        "name",
-        "temperature.gpu",
-        "utilization.gpu",
-        "memory.used",
-        "memory.total",
-        "power.draw",
-        "enforced.power.limit",
-        "clocks.current.sm",
-        "clocks.current.memory",
-    ];
-    let query = format!("--query-gpu={}", KEYS.join(","));
-    let output = command("nvidia-smi", &[&query, "--format=csv,noheader,nounits"])?;
-    Ok(parse_gpu_metrics(&output))
+    let mut last_error = String::from("nvidia-smi GPU query failed");
+    for keys in [GPU_METRIC_KEYS, GPU_METRIC_KEYS_COMPAT] {
+        let query = format!("--query-gpu={}", keys.join(","));
+        match command("nvidia-smi", &[&query, "--format=csv,noheader,nounits"]) {
+            Ok(output) => {
+                let parsed = parse_gpu_metrics_with(&output, keys);
+                if parsed["gpus"].as_array().is_some_and(|gpus| !gpus.is_empty()) {
+                    return Ok(parsed);
+                }
+                last_error = format!("Unexpected nvidia-smi GPU output: {output}");
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 fn status<T: Serialize>(result: Result<T, String>) -> Value {
@@ -941,6 +983,19 @@ mod tests {
         assert_eq!(g["enforced_power_limit_w"], 95.0);
         assert_eq!(g["sm_clock_mhz"], 1890.0);
         assert_eq!(g["mem_clock_mhz"], 9001.0);
+    }
+
+    #[test]
+    fn parses_nvidia_gpu_metrics_without_enforced_limit() {
+        use super::parse_gpu_metrics_with;
+        let out = parse_gpu_metrics_with(
+            "NVIDIA GeForce RTX 3060 Laptop GPU, 44, 12, 700, 6144, 22.5, 80.00, 1500, 7001\n",
+            super::GPU_METRIC_KEYS_COMPAT,
+        );
+        let g = &out["gpus"][0];
+        assert_eq!(g["name"], "NVIDIA GeForce RTX 3060 Laptop GPU");
+        assert_eq!(g["enforced_power_limit_w"], 80.0);
+        assert_eq!(g["mem_clock_mhz"], 7001.0);
     }
 
     #[test]

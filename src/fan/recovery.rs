@@ -51,6 +51,14 @@ pub(super) fn user_pending() -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.len() != 0)
 }
 
+impl Drop for Journal {
+    fn drop(&mut self) {
+        // A child between fork and exec can briefly outlive this session's fd.
+        // Release ownership as soon as the session finishes its recovery work.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 impl Journal {
     pub(super) fn open_for_session() -> io::Result<(Self, Vec<Snapshot>)> {
         let uid = unsafe { libc::geteuid() };
@@ -118,5 +126,24 @@ impl Journal {
             self.0.sync_data()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_session_releases_lock_even_with_inherited_descriptor() {
+        let path = std::env::temp_dir().join(format!("revo-journal-{}", std::process::id()));
+        let (journal, _) = Journal::open(&path).unwrap();
+        // A concurrent fork can retain the open file description until exec.
+        let inherited = journal.0.try_clone().unwrap();
+        assert!(Journal::open(&path).is_err());
+        drop(journal);
+        let reopened = Journal::open(&path);
+        drop(inherited);
+        fs::remove_file(path).unwrap();
+        assert!(reopened.is_ok());
     }
 }

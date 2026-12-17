@@ -864,14 +864,7 @@ static void setup_actions(AppContext* ctx) {
             });
     };
 
-    a.apply_tuning = [ctx](bool only_changed) {
-        if (ctx->state.tuning_busy) return;
-        if (only_changed && ctx->state.pending_tuning_diffs().empty()) {
-            ctx->state.tuning_error.clear();
-            refresh_active_view(ctx);
-            return;
-        }
-        Json cfg = ctx->state.build_tuning_config(only_changed);
+    auto submit_tuning = [ctx](Json cfg) {
         ctx->state.tuning_busy = true;
         ctx->state.tuning_error.clear();
         refresh_active_view(ctx);
@@ -879,6 +872,21 @@ static void setup_actions(AppContext* ctx) {
             [ctx](bool ok, const Json& res, const std::string& err) {
                 handle_tuning_reply(ctx, ok, res, err, true, ctx->i18n.t("Applied"));
             });
+    };
+
+    a.retry_gpu_power = [ctx, submit_tuning]() {
+        if (!ctx->state.tuning_busy && ctx->state.can_retry_gpu_power())
+            submit_tuning(ctx->state.gpu_power_retry_config());
+    };
+
+    a.apply_tuning = [ctx, submit_tuning](bool only_changed) {
+        if (ctx->state.tuning_busy) return;
+        if (only_changed && ctx->state.pending_tuning_diffs().empty()) {
+            ctx->state.tuning_error.clear();
+            refresh_active_view(ctx);
+            return;
+        }
+        submit_tuning(ctx->state.build_tuning_config(only_changed));
     };
 
     a.discard_tuning = [ctx]() {
@@ -1000,14 +1008,13 @@ static void setup_actions(AppContext* ctx) {
                 }
                 if (cfg["cpu"]["amdStatus"].is_str()) ctx->state.amd_status_draft = cfg["cpu"]["amdStatus"].as_str();
                 if (cfg["cpu"]["dynamicEpp"].is_str()) ctx->state.dynamic_epp_draft = cfg["cpu"]["dynamicEpp"].as_str();
+                ctx->state.cpu_power.load(cfg);
                 const auto& smu = cfg["smu"];
                 if (smu.is_obj() && !smu.as_obj().empty()) {
                     ctx->state.smu_draft.enabled = true;
-                    ctx->state.smu_draft.fast_w = static_cast<int>(std::round(smu["fastLimitMw"].as_num(120000) / 1000.0));
-                    ctx->state.smu_draft.slow_w = static_cast<int>(std::round(smu["slowLimitMw"].as_num(100000) / 1000.0));
-                    ctx->state.smu_draft.stapm_time = static_cast<int>(smu["stapmTime"].as_int(10));
-                    ctx->state.smu_draft.slow_time = static_cast<int>(smu["slowTime"].as_int(10));
-                    ctx->state.smu_draft.tctl_temp = static_cast<int>(smu["tctlTemp"].as_int(90));
+                    ctx->state.smu_draft.stapm_time = static_cast<int>(smu["stapmTime"].as_int(ctx->state.smu_live.stapm_time));
+                    ctx->state.smu_draft.slow_time = static_cast<int>(smu["slowTime"].as_int(ctx->state.smu_live.slow_time));
+                    ctx->state.smu_draft.tctl_temp = static_cast<int>(smu["tctlTemp"].as_int(ctx->state.smu_live.tctl_temp));
                 } else {
                     ctx->state.smu_draft.enabled = false;
                 }

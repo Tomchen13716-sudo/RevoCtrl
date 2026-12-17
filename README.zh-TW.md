@@ -36,22 +36,31 @@
 - **顯示卡**：NVIDIA GeForce RTX 5090 Laptop GPU
 - **驗證環境**：Ubuntu 24.04 / 26.04 LTS（`x86_64`）、KDE Plasma、`tuxedo_io`（`0.3.9`）、`ryzen_smu`（`0.1.7`）、NVIDIA 專有驅動程式
 
-### 跨模具與非 AMD 平台相容性說明
+### 跨硬體平台相容性說明（顯示卡／CPU／主機板品牌）
 
-#### 1. 非機械革命模具（其他品牌／模具）
+#### 0. 顯示卡世代（NVIDIA RTX 30／40／50 系）
+- **已適配 30 系（Ampere）、40 系（Ada）、50 系（Blackwell）**：功耗牆上限、SM／記憶體鎖頻與監控皆走 NVIDIA 官方 `nvidia-smi`／NVML 介面，不依賴特定型號白名單。
+- **欄位相容**：自動探測 `enforced.power.limit` 與舊驅動的 `power.limit` 欄位，任一可用即可讀取功耗設定與約束；監控路徑同樣相容兩套欄位。
+- **受限時的回退**：若驅動／OEM 拒絕直接寫入功耗牆（筆電常見），介面回退為 SM 頻率調節守護程序以逼近目標功耗；未暴露或不支援的項目顯示為不可用，不會誤報成功。
+- **前提**：需要 NVIDIA 專有驅動與 `nvidia-smi`（核心層廠商驅動不隨包分發）。
+
+#### 1. CPU 品牌（Intel／AMD）
+- **通用調校（兩家皆支援）**：CPU 頻率／調控器／EPP／Boost、標準核心 `powercap` RAPL 功耗限制。Boost 自動偵測 Intel `intel_pstate/no_turbo`（反向語意）與 AMD／通用 `cpufreq/boost`；`amd_pstate` 專屬 status／動態 EPP 節點不存在時介面隱藏對應列。
+- **AMD 專屬調校**：SMU／進階功耗調校與 PBO／Curve Optimizer 依賴 `ryzen_smu` 核心驅動或 `ryzenadj`／`ryzenadj-ng`；驅動就緒時啟用，缺失時顯示不可用。
+
+#### 2. 主機板／模具品牌（EC 與風扇）
+- **同方／Uniwill EC 能力查詢**：辨識 MECHREVO、Tongfang、Uniwill、XMG、SCHENKER、ELUKTRONICS、TUXEDO、HASEE、MACHENIKE 等品牌；其他品牌若暴露 `/proc/acpi/call` 同樣啟用 Uniwill EC 探測，不因品牌名稱不在清單而全面停用。
+- **其他品牌／模具**：燈控依賴 ITE 8291/8233 USB HID 與特定 `report_descriptor`，僅同款控制器可用；風扇依 `/dev/tuxedo_io` → 標準 `hwmon` PWM → `ec_sys`（需在 `/etc/revo-ctrl/fan-ec` 提供機型 EC 設定）三級回退。
 - **燈光控制（不相容）**：`src/lighting.rs` 硬編碼比對了 ITE 8291/8233 的 USB HID 裝置（`048d:600b`／`048d:7001`）及特定的 `report_descriptor`，僅支援搭載同款 ITE 控制器之機械革命／同方（Tongfang）／Uniwill 模具，其他模具無法辨識。
 - **風扇控制（部分相容）**：`src/fan.rs` 依以下優先順序自動退回：
   1. `/dev/tuxedo_io`（Uniwill／機械革命專用，見 `src/tuxedo.rs`）；
   2. **標準核心 `hwmon` PWM 節點（`/sys/class/hwmon`）**：只要目標筆電的核心驅動程式暴露了標準 `hwmon` PWM 介面即可通用控制；
   3. **`ec_sys` debugfs（`/sys/kernel/debug/ec/ec0/io`，見 `src/fan_ec.rs`）**：需在 `/etc/revo-ctrl/fan-ec` 手動提供對應機型的 EC 暫存器設定。
 
-#### 2. 非 AMD CPU（如 Intel 平台）
-- **通用調校（相容）**：`src/tuning.rs` 中的 CPU 頻率／調控器（governor）／EPP／Boost、標準核心 `powercap` RAPL 功耗限制（`/sys/class/powercap`）以及 NVIDIA GPU 調校均基於通用 Linux 介面，Intel CPU 可正常使用。
-- **AMD 專屬調校（不相容）**：`src/tuning.rs` 中的 SMU 與功耗進階調校（以及 `src/pbo.rs` 中的 PBO／Curve Optimizer）依賴 `ryzen_smu` 核心驅動程式（`/sys/kernel/ryzen_smu_drv`）或 `ryzenadj`／`ryzenadj-ng` 工具，在非 AMD 平台上會偵測為不可用。
-
 ### 未測試環境與版本聲明
-- **Fedora / RHEL / Rocky（`dnf`）**、**Arch / Manjaro（`pacman`）**、**openSUSE（`zypper`）** 以及較舊的 **`glibc < 2.39` 發行版**（例如 Ubuntu 22.04、Debian 12、Rocky 9）之安裝腳本皆依各發行版標準套件規範撰寫，**目前尚未在實機環境逐一完整驗證**。
-- **原生 GNOME、XFCE、Cinnamon、純 X11 工作階段、Intel 平台筆電及其他非同方／Uniwill EC 模具機型**尚未經過全面測試；部分控制項可能因硬體或核心介面差異而顯示為唯讀或不可用。
+- **Fedora / RHEL / Rocky（`dnf`）**、**Arch / Manjaro（`pacman`）**、**openSUSE（`zypper`）** 安裝腳本依各發行版標準套件規範撰寫且自帶執行期函式庫，**但尚未逐發行版在實機驗證**。
+- **顯示卡／CPU 世代適配屬程式碼層相容**：RTX 30/40/50 系與 Intel／AMD 欄位探測及回退已依介面規格實作並通過單元測試，但目前僅在 9955HX3D + RTX 5090 實機完整驗證；30/40 系、Intel 平台及其他主機板品牌仍需社群實機測試。
+- **原生 GNOME、XFCE、Cinnamon、純 X11 工作階段**尚未經過完整測試。
 - 歡迎社群回報實機測試結果、提交 Issue 或硬體相容性 PR。
 
 ---
@@ -60,7 +69,7 @@
 
 開箱即用的發行安裝檔位於 [`releases/`](releases/) 目錄（可使用 `cd releases && sha256sum -c SHA256SUMS.txt` 驗證雜湊完整性）：
 
-### 方式一：Debian / Ubuntu / Linux Mint / Pop!_OS（`.deb`，需 `glibc >= 2.39`）
+### 方式一：Debian / Ubuntu / Linux Mint / Pop!_OS（`.deb`，自帶執行期函式庫）
 
 在軟體中心雙擊 `revo-ctrl_<version>_amd64.deb`，或在終端機執行：
 
@@ -68,11 +77,11 @@
 sudo apt install ./releases/revo-ctrl_*_amd64.deb
 ```
 
-> 請使用 `sudo apt install ./檔案.deb`（切勿僅使用 `dpkg -i`），以便自動補齊所需執行期函式庫。隨時可透過 `sudo apt remove revo-ctrl` 完整移除。
+> 套件已內含 glibc 載入器、全部共用函式庫與後備字型，無需安裝任何執行期函式庫；僅使用系統內建 `pkexec`／polkit 做按需提權（桌面發行版預設已有）。隨時可透過 `sudo apt remove revo-ctrl` 完整移除。
 
 ### 方式二：全主流發行版一鍵自解壓安裝檔（`.run`）
 
-支援 **Ubuntu/Debian（`apt`）**、**Fedora/RHEL/Rocky（`dnf`）**、**Arch/Manjaro（`pacman`）**、**openSUSE（`zypper`）**，並在舊版系統（`glibc < 2.39`）上自動退回至原始碼編譯安裝：
+內含 glibc 載入器、全部共用函式庫與後備字型，支援 **Ubuntu/Debian**、**Fedora/RHEL/Rocky**、**Arch/Manjaro**、**openSUSE** 等 x86_64 發行版；僅在系統缺少 `pkexec`／polkit 時呼叫對應套件管理器補齊：
 
 ```bash
 chmod +x releases/revo-ctrl-*-linux-x86_64.run
@@ -95,8 +104,9 @@ cd revo-ctrl-*-linux-x86_64-setup
 - 完整解除安裝：`sudo /usr/local/libexec/revo-ctrl/uninstall.sh`
 
 ### 環境需求與限制說明
-- **架構與預編譯相容範圍**：僅支援 `x86_64` Linux（不支援 ARM64）。預編譯執行檔要求 `glibc >= 2.39` 與 `libstdc++ >= 13`。
-- **安裝期間需要連線網路（非離線包）**：安裝缺少的執行期函式庫需連網存取系統套件庫；舊系統（`glibc < 2.39`）自動切換至原始碼編譯時，亦須連網安裝開發套件、存取 `sh.rustup.rs`（若未安裝 Rust `>= 1.82`）與 `crates.io`（未內嵌離線 crate）。
+- **架構與離線執行**：僅支援 `x86_64` Linux（不支援 ARM64）。發行包自帶 `lib/ld-linux-x86-64.so.2`、55 個共用函式庫閉包與 DejaVu／WQY 字型，正常安裝與使用**無需連網**，也無需安裝系統執行期函式庫。
+- **仍屬系統級前置**：`pkexec`／polkit（常規桌面發行版預設已裝；缺失時安裝腳本會嘗試透過系統套件管理器補齊）；GPU 控制需要 NVIDIA 專有驅動，AMD PBO／SMU 需要 `ryzen_smu` 核心模組（核心驅動不隨包分發）。
+- **體積**：比非捆綁版大約多 20 MB。
 - **系統匣圖示顯示**：KDE Plasma、XFCE、Cinnamon 原生支援系統匣圖示；原生 GNOME 需安裝 AppIndicator 擴充功能才可顯示（不影響從應用程式選單或終端機開啟主視窗）。
 
 ---
@@ -172,6 +182,7 @@ CPU／GPU 調校、AMD PBO／SMU、內建風扇背景服務及行程優先權調
 - 開關 **CPU Boost（渦輪加速）** 與 **電池模式限制加速（Bat Turbo）**（使用電池時自動關閉渦輪加速省電，接上電源自動恢復）。
 - 細部調整 **最低／最高 CPU 時脈**、**頻率調控器（Governor）** 與 **效能偏好（EPP）**。
 - 展開 **CPU Scope, `amd_pstate` & SMU Limits** 可調整單一 Policy／全核作用域、`amd_pstate` 模式與 STAPM／Fast／Slow／Tctl 溫度牆限制。
+- 在 **Power & CPU** 的摺疊區拖曳 **PL1 / PL2 / PL Peak**，再按 **套用**。原生 RAPL 依 CPU 封裝（package-0）的長期、短期和峰值限制配對，缺少的項目會停用。AMD 機型請先開啟 **AMD SMU**，三項分別調整 STAPM、Slow PPT 和 Fast PPT，名稱代表相似用途，並非 Intel 暫存器。唯寫介面顯示上次確認的設定，未知值顯示「—」。開關只解鎖編輯，關閉不會還原韌體預設值。
 
 ### 4. AMD PBO 與 Curve Optimizer 降壓超頻（AMD PBO & CO）
 <p align="center">

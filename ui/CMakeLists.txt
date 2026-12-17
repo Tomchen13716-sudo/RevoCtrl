@@ -82,85 +82,45 @@ if(EXISTS "${WAYLAND_PROTOCOLS_DIR}/staging/xdg-activation/xdg-activation-v1.xml
     list(APPEND RC_WL_DEFS RC_HAVE_XDG_ACTIVATION)
 endif()
 
-add_executable(revo-ctrl-ui
-    src/main.cpp
+# Compile the shared views and IPC once for the application and its tests.
+add_library(revo-ctrl-common STATIC
     src/ipc.cpp
-    src/backend_wayland.cpp
-    src/backend_x11.cpp
     src/text.cpp
     src/theme.cpp
     src/ui.cpp
     src/charts.cpp
-    src/compact_view.cpp
     src/full_view.cpp
     src/monitor_view.cpp
     src/sys_monitor.cpp
-    ${WL_PROTO_SRCS}
-    ${WL_PROTO_HDRS}
 )
-
-target_include_directories(revo-ctrl-ui PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    "${WL_PROTO_DIR}"
-)
-
-target_link_libraries(revo-ctrl-ui PRIVATE
-    PkgConfig::WAYLAND_CLIENT
-    PkgConfig::WAYLAND_CURSOR
-    PkgConfig::XKBCOMMON
-    PkgConfig::CAIRO
-    PkgConfig::FREETYPE
-    PkgConfig::HARFBUZZ
-    PkgConfig::FONTCONFIG
-    PkgConfig::X11
+target_include_directories(revo-ctrl-common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(revo-ctrl-common PUBLIC
+    PkgConfig::CAIRO PkgConfig::FREETYPE PkgConfig::HARFBUZZ PkgConfig::FONTCONFIG
     $<$<BOOL:${RSVG_FOUND}>:PkgConfig::RSVG>
-    ${CMAKE_DL_LIBS}
-    pthread
+    ${CMAKE_DL_LIBS} pthread
 )
-
-target_compile_definitions(revo-ctrl-ui PRIVATE ${RC_WL_DEFS} $<$<BOOL:${RSVG_FOUND}>:RC_HAVE_RSVG>)
-
-target_compile_options(revo-ctrl-ui PRIVATE
+target_compile_definitions(revo-ctrl-common PUBLIC $<$<BOOL:${RSVG_FOUND}>:RC_HAVE_RSVG>)
+target_compile_options(revo-ctrl-common PUBLIC
     $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wno-unused-parameter>
     $<$<NOT:$<CONFIG:Debug>>:-O2 -ffunction-sections -fdata-sections>
 )
-
-target_link_options(revo-ctrl-ui PRIVATE
+target_link_options(revo-ctrl-common INTERFACE
     $<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections -Wl,--as-needed>
+)
+
+add_executable(revo-ctrl-ui
+    src/main.cpp src/backend_wayland.cpp src/backend_x11.cpp src/compact_view.cpp
+    ${WL_PROTO_SRCS} ${WL_PROTO_HDRS}
+)
+target_include_directories(revo-ctrl-ui PRIVATE "${WL_PROTO_DIR}")
+target_compile_definitions(revo-ctrl-ui PRIVATE ${RC_WL_DEFS})
+target_link_libraries(revo-ctrl-ui PRIVATE revo-ctrl-common
+    PkgConfig::WAYLAND_CLIENT PkgConfig::WAYLAND_CURSOR PkgConfig::XKBCOMMON PkgConfig::X11
 )
 
 enable_testing()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui_tests.cpp")
-    add_executable(revo-ctrl-ui-tests
-        tests/ui_tests.cpp
-        src/text.cpp
-        src/theme.cpp
-        src/ui.cpp
-        src/charts.cpp
-        src/ipc.cpp
-        src/full_view.cpp
-        src/monitor_view.cpp
-        src/sys_monitor.cpp
-    )
-    target_include_directories(revo-ctrl-ui-tests PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    )
-    target_link_libraries(revo-ctrl-ui-tests PRIVATE
-        PkgConfig::CAIRO
-        PkgConfig::FREETYPE
-        PkgConfig::HARFBUZZ
-        PkgConfig::FONTCONFIG
-        $<$<BOOL:${RSVG_FOUND}>:PkgConfig::RSVG>
-        ${CMAKE_DL_LIBS}
-        pthread
-    )
-    target_compile_definitions(revo-ctrl-ui-tests PRIVATE $<$<BOOL:${RSVG_FOUND}>:RC_HAVE_RSVG>)
-    target_compile_options(revo-ctrl-ui-tests PRIVATE
-        -Wall -Wextra -Wno-unused-parameter
-        $<$<NOT:$<CONFIG:Debug>>:-O2 -ffunction-sections -fdata-sections>
-    )
-    target_link_options(revo-ctrl-ui-tests PRIVATE
-        $<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections -Wl,--as-needed>
-    )
+    add_executable(revo-ctrl-ui-tests tests/ui_tests.cpp)
+    target_link_libraries(revo-ctrl-ui-tests PRIVATE revo-ctrl-common)
     add_test(NAME ui_tests COMMAND revo-ctrl-ui-tests)
 endif()

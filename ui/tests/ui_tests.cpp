@@ -180,6 +180,36 @@ void test_state() {
     CHECK(cfg["cpu"]["policies"].as_arr()[0]["maxFreqKhz"].as_int() == 4800000);
     CHECK(cfg["gpu"]["powerLimitW"].as_int() == 130);
 
+    CHECK(cfg["cpu"]["policies"].as_arr()[0]["boost"].is_null());
+    CHECK(cfg["cpu"]["policies"].as_arr()[0]["minFreqKhz"].is_null());
+    {
+        auto poll = st;
+        auto& policies = poll.tuning["cpu"]["policies"].mut_arr();
+        policies[0]["epp"] = "power";
+        policies.insert(policies.begin(), rc::Json::parse(R"({"id":"policy9","governor":"powersave"})"));
+        poll.tuning["amdPstate"] = "passive";
+        poll.tuning["smu_last"] = rc::Json::parse(R"({"fastLimitMw":80000})");
+        poll.sync_tuning_from_live(false);
+        CHECK(poll.cpu_draft.size() == 2);
+        CHECK(poll.cpu_draft[1].max_mhz == 4800);
+        CHECK(poll.cpu_draft[1].epp == "power");
+        CHECK(poll.amd_status_draft == "passive");
+        CHECK(poll.cpu_power.limits[2].draft == 80000);
+        auto delta = poll.build_tuning_config(true);
+        CHECK(delta["cpu"]["policies"].as_arr().size() == 1);
+        CHECK(delta["cpu"]["policies"].as_arr()[0]["id"].as_str() == st.cpu_live[0].id);
+        CHECK(delta["smu"].as_obj().empty());
+        poll.smu_draft.tctl_temp = 83;
+        auto thermal = poll.build_tuning_config(true);
+        CHECK(thermal["smu"].as_obj().size() == 1);
+        CHECK(thermal["smu"]["tctlTemp"].as_int() == 83);
+        poll.tuning["gpu"]["gpus"] = rc::Json::array();
+        poll.sync_tuning_from_live(false);
+        CHECK(!poll.gpu_draft.available);
+        CHECK(poll.build_tuning_config(true)["gpu"].as_obj().empty());
+        CHECK(poll.build_tuning_config(false)["smu"]["fastLimitMw"].as_int() == 80000);
+    }
+
     // Locked core + memory clocks + power limit must survive live sync without snapping back
     auto& gpu0 = st.tuning["gpu"]["gpus"].mut_arr()[0];
     gpu0["lock_gpu_min_mhz"] = 2000;
@@ -194,6 +224,20 @@ void test_state() {
     CHECK(st.gpu_draft.mem_lock_mhz == 5000);
     CHECK(st.gpu_draft.power_w == 130);
     CHECK(st.pending_tuning_diffs().empty());
+
+    gpu0["power_max_w"] = 175;
+    gpu0["power_limit_w"] = 175;
+    gpu0["software_cap_w"] = 175;
+    gpu0["enforced_power_limit_w"] = 40;
+    st.sync_tuning_from_live(true);
+    CHECK(st.can_retry_gpu_power());
+    CHECK(st.build_tuning_config(true)["gpu"]["powerLimitW"].is_null());
+    auto retry = st.gpu_power_retry_config();
+    CHECK(retry["gpu"]["powerLimitW"].as_int() == 175);
+    CHECK(retry.as_obj().size() == 1 && retry["gpu"].as_obj().size() == 2);
+    gpu0["enforced_power_limit_w"] = 175;
+    st.sync_tuning_from_live(false);
+    CHECK(!st.can_retry_gpu_power());
 
     // Hidden parent must disable child button interaction
     rc::ThemeEngine th;
@@ -347,6 +391,34 @@ void test_two_fan_state() {
     CHECK(std::string(st.fan_restore_status()) == "Restoring...");
     st.fan["restore_failed"] = true;
     CHECK(std::string(st.fan_restore_status()) == "Restore failed");
+}
+
+void test_view_replacement_during_click() {
+    rc::ThemeEngine theme;
+    rc::WindowRoot root(theme.palette_ptr(), nullptr);
+    auto button = std::make_unique<rc::Button>(theme.palette_ptr(), "Expand");
+    auto* b = button.get();
+    bool clicked = false;
+    b->set_on_click([&]() {
+        root.set_content(nullptr);
+        clicked = true;
+    });
+    root.set_content(std::move(button));
+    b->layout({0, 0, 100, 40});
+    CHECK(b->on_mouse_down(10, 10, rc::MouseLeft, 0));
+    CHECK(b->on_mouse_up(10, 10, rc::MouseLeft));
+    CHECK(clicked);
+
+    auto bar = std::make_unique<rc::SegmentedBar>(theme.palette_ptr());
+    auto* seg = bar.get();
+    std::string selected;
+    seg->set_on_change([&](const std::string& id) {
+        root.set_content(nullptr);
+        selected = id;
+    });
+    root.set_content(std::move(bar));
+    seg->set_active("monitor", true);
+    CHECK(selected == "monitor");
 }
 
 void test_fan_mode_clicks() {
@@ -856,6 +928,8 @@ void test_gpu_power_and_clock_apply_workflow() {
         applied_cfg = st.build_tuning_config(only_changed);
     };
 
+    act.retry_gpu_power = [&]() { applied_cfg = st.gpu_power_retry_config(); };
+
     rc::FullView fv(&st, &i18n, &theme, act);
     rc::WindowRoot root(theme.palette_ptr());
     root.set_content(fv.take_widget());
@@ -945,6 +1019,132 @@ void test_gpu_power_and_clock_apply_workflow() {
     CHECK(applied_cfg["gpu"]["powerLimitW"].as_int() == st.gpu_draft.power_w);
     CHECK(applied_cfg["gpu"]["lockGpuClocks"]["max"].as_int() == st.gpu_draft.lock_max_mhz);
     CHECK(applied_cfg["gpu"]["lockMemoryClocks"]["max"].as_int() == 5000);
+
+    auto& row = st.tuning["gpu"]["gpus"].mut_arr()[0];
+    row["power_limit_w"] = 175;
+    row["software_cap_w"] = 175;
+    row["enforced_power_limit_w"] = 40;
+    st.sync_tuning_from_live(true);
+    fv.refresh();
+    root.relayout_now();
+    auto* retry = find_btn(find_btn, gpu_card, "Retry Power");
+    CHECK(retry && retry->is_effectively_enabled());
+    if (retry) {
+        auto b = retry->bounds();
+        root.handle_pointer_button(b.x + b.w / 2, b.y + b.h / 2, rc::MouseLeft, true, 9);
+        root.handle_pointer_button(b.x + b.w / 2, b.y + b.h / 2, rc::MouseLeft, false, 10);
+    }
+    CHECK(apply_calls == 1);
+    CHECK(applied_cfg["gpu"]["powerLimitW"].as_int() == 175);
+    CHECK(applied_cfg.as_obj().size() == 1 && applied_cfg["gpu"].as_obj().size() == 2);
+    // The CPU controls live inside the existing collapsed section.
+    auto* cpu = find_card(find_card, fv.widget(), "Power & CPU");
+    CHECK(cpu);
+    if (!cpu) return;
+    rc::Expander* advanced = nullptr;
+    for (const auto& child : cpu->body()->children()) {
+        if (auto* exp = dynamic_cast<rc::Expander*>(child.get())) advanced = exp;
+    }
+    CHECK(advanced && !advanced->expanded());
+    if (!advanced) return;
+    const double collapsed = cpu->bounds().h;
+    st.tuning["smu"] = rc::Json::parse(R"({"available":true})");
+    st.sync_tuning_from_live(true);
+    fv.refresh();
+    root.relayout_now();
+    CHECK_NEAR(cpu->bounds().h, collapsed, 0.1);
+    advanced->set_expanded(true);
+    root.relayout_now();
+    std::vector<rc::CapsuleSlider*> limits;
+    collect_sliders(collect_sliders, advanced->content(), limits);
+    CHECK(limits.size() == 6);
+    if (limits.size() != 6) return;
+    CHECK(!limits[0]->enabled());
+    CHECK_NEAR(limits[0]->bounds().h, sliders[0]->bounds().h, 0.01);
+    for (const auto& row : advanced->content()->children()) {
+        for (const auto& child : row->children()) {
+            if (auto* sw = dynamic_cast<rc::SwitchToggle*>(child.get())) {
+                auto b = sw->bounds();
+                root.handle_pointer_button(b.x + b.w/2, b.y + b.h/2, rc::MouseLeft, true, 11);
+                root.handle_pointer_button(b.x + b.w/2, b.y + b.h/2, rc::MouseLeft, false, 12);
+            }
+        }
+    }
+    CHECK(st.smu_draft.enabled);
+    CHECK(st.pending_tuning_diffs().empty());
+    auto drag = [&](size_t i, double ratio) {
+        root.relayout_now();
+        auto b = limits[i]->bounds();
+        CHECK(limits[i]->is_effectively_enabled() && b.w > 100);
+        root.handle_pointer_button(b.x + b.w * 0.2, b.y + b.h/2, rc::MouseLeft, true, 13);
+        root.handle_pointer_move(b.x + b.w * ratio, b.y + b.h/2);
+        root.handle_pointer_button(b.x + b.w * ratio, b.y + b.h/2, rc::MouseLeft, false, 14);
+    };
+    drag(2, 0.503);
+    auto peak_only = st.build_tuning_config(true);
+    CHECK(peak_only["smu"].as_obj().size() == 1);
+    CHECK(peak_only["smu"]["fastLimitMw"].as_int() == 130700);
+    CHECK(apply_calls == 1);
+    auto left = limits[0]->bounds();
+    root.handle_pointer_button(left.x + 0.01, left.y + left.h/2, rc::MouseLeft, true, 17);
+    root.handle_pointer_button(left.x + 0.01, left.y + left.h/2, rc::MouseLeft, false, 18);
+    CHECK(st.cpu_power.limits[0].draft == 10000);
+    drag(0, 0.25);
+    drag(1, 0.35);
+    st.sync_tuning_from_live(false);
+    fv.refresh();
+    root.relayout_now();
+    auto* apply = find_btn(find_btn, fv.widget(), "Apply Tuning (Root)");
+    CHECK(apply && apply->is_effectively_enabled());
+    if (apply) {
+        auto b = apply->bounds();
+        root.handle_pointer_button(b.x+b.w/2, b.y+b.h/2, rc::MouseLeft, true, 15);
+        root.handle_pointer_button(b.x+b.w/2, b.y+b.h/2, rc::MouseLeft, false, 16);
+    }
+    CHECK(apply_calls == 2);
+    CHECK(applied_cfg["smu"]["stapmLimitMw"].as_int() == 70000);
+    CHECK(applied_cfg["smu"]["slowLimitMw"].as_int() == 94000);
+    CHECK(applied_cfg["smu"]["fastLimitMw"].as_int() == 130700);
+    CHECK(applied_cfg["smu"].as_obj().size() == 3);
+    auto preset = st.build_tuning_config(false);
+    CHECK(preset["smu"].as_obj().size() == 3);
+    st.sync_tuning_from_live(true);
+    CHECK(st.pending_tuning_diffs().empty());
+    st.cpu_power.load(preset);
+    CHECK(st.cpu_power.limits[2].draft == 130700);
+
+    // A missing PL2 can move PL4 to index 1. Never guess based on its position.
+    st.tuning["smu"]["available"] = false;
+    st.tuning["power"] = rc::Json::parse(R"({"domains":[
+        {"id":"intel-rapl:0:0","label":"core","constraints":[{"index":0,"name":"long_term","current_uw":5000000}]},
+        {"id":"intel-rapl:0","label":"package-0","constraints":[
+            {"index":0,"name":"long_term","current_uw":42000000},
+            {"index":1,"name":"peak_power","current_uw":90000000,"min_power_uw":20000000,"max_power_uw":180000000}
+        ]}]})");
+    st.sync_tuning_from_live(true);
+    fv.refresh();
+    CHECK(!limits[1]->enabled() && limits[2]->enabled());
+    CHECK_NEAR(limits[0]->value(), 42, 0.01);
+    drag(2, 0.55);
+    auto cfg = st.build_tuning_config(true);
+    const auto& domains = cfg["power"]["domains"].as_arr();
+    CHECK(cfg["smu"].as_obj().empty());
+    CHECK(domains.size() == 1);
+    if (domains.size() == 1) {
+        CHECK(domains[0]["constraint"].as_int() == 1);
+        CHECK(domains[0]["constraintName"].as_str() == "peak_power");
+        CHECK(domains[0]["limitMw"].as_int() == 108000);
+    }
+    st.sync_tuning_from_live(true);
+    st.cpu_power.load(cfg);
+    CHECK(st.cpu_power.limits[2].draft == 108000);
+    CHECK(st.cpu_power.limits[0].draft == 42000);
+    st.tuning["power"] = rc::Json::object();
+    st.sync_tuning_from_live(false);
+    fv.refresh();
+    CHECK(!limits[0]->enabled() && !limits[1]->enabled() && !limits[2]->enabled());
+    CHECK(st.pending_tuning_diffs().empty());
+
 }
 
 void test_sys_monitor_and_monitor_view() {
@@ -1136,6 +1336,7 @@ void test_json_hardening() {
 } // namespace
 
 int main() {
+    test_view_replacement_during_click();
     test_json();
     test_json_hardening();
     test_i18n();
